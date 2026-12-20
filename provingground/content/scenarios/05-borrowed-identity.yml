@@ -277,3 +277,9 @@ debrief: |
   - A stolen token works from outside the pod. Source address and user agent in the audit log are how you notice it has travelled.
   - For an identity that should be silent, the best detection is the simplest one: any use at all.
   - The same pattern exists in the cloud. An SSRF that reaches the instance metadata service returns the instance role's credentials. The fix has the same shape: remove the reachable credential, shrink the role, and add a default-deny egress rule.
+replay:
+  intro: The attacker has read the thumbnailer's token through the file-fetching bug. Turning off the token mount stops that theft; this replay shows what the token is worth if it leaks some other way.
+  identity: {namespace: web, name: thumbnailer}
+  steps:
+    - {id: list-secrets, role: attack, title: List Secrets in the web namespace, verb: list, resource: secrets, namespace: web}
+    - {id: list-config, role: attack, title: List ConfigMaps in the web namespace, verb: list, resource: configmaps, namespace: web}

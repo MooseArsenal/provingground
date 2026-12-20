@@ -374,7 +374,17 @@
             });
             var del = el('button', { class: 'btn', type: 'button', text: 'Delete cluster' });
             del.addEventListener('click', function () { cluster('delete', del); });
-            row.appendChild(go); row.appendChild(del);
+            row.appendChild(go);
+            if (s.replay) {
+              var rp = el('button', { class: 'btn', type: 'button', text: 'Replay the attack' });
+              rp.addEventListener('click', function () {
+                clear(out).appendChild(el('p', { class: 'small muted', text: 'Replaying against the original manifest, then against your fix… about half a minute.' }));
+                busy(rp, api('POST', '/api/scenarios/' + id + '/live/replay', { manifest: getManifest() })).then(showReplay)
+                  .catch(function (e) { clear(out).appendChild(notice('error', e.message)); });
+              });
+              row.appendChild(rp);
+            }
+            row.appendChild(del);
           } else if (ready && !running) {
             var mk = el('button', { class: 'btn', type: 'button', text: 'Create cluster' });
             mk.addEventListener('click', function () { cluster('create', mk); });
@@ -398,13 +408,28 @@
           if (r.pod_security.length) out.appendChild(el('details', { class: 'policy' }, [el('summary', { text: 'What the "restricted" Pod Security profile would still flag (' + r.pod_security.length + ')' }), el('ul', { class: 'small' }, r.pod_security.map(function (w) { return el('li', { text: w }); }))]));
           if (r.skipped.length) out.appendChild(el('ul', { class: 'small muted' }, r.skipped.map(function (w) { return el('li', { text: w }); })));
         }
+        function showReplay(r) {
+          var words = { allowed: 'succeeded', denied: 'refused', error: 'could not run' };
+          clear(out).appendChild(notice(r.ok ? 'ok' : 'warn', r.ok ? 'With your fix, every attack step is refused and the application still works.' : 'The attack still gets somewhere, or the application lost something it needs.'));
+          r.errors.forEach(function (e) { out.appendChild(notice('error', e)); });
+          if (!r.attack_worked_before) out.appendChild(notice('warn', 'Part of the attack did not work even against the original manifest, so this run proves less than it should.'));
+          out.appendChild(el('p', { class: 'small muted', text: r.intro }));
+          out.appendChild(el('p', { class: 'small muted', text: 'Requests were sent to the API server as ' + r.identity + ', using a real token that expires in ten minutes.' }));
+          out.appendChild(el('ul', { class: 'checks' }, r.steps.map(function (st) {
+            var li = line(st.good, (st.role === 'attack' ? 'Attack: ' : 'Normal use: ') + st.title);
+            li.appendChild(el('span', { class: 'why', text: 'Original manifest: ' + words[st.before] + '. ' + st.before_detail + '.' }));
+            li.appendChild(el('span', { class: 'why', text: 'Your fix: ' + words[st.after] + '. ' + st.after_detail + '.' }));
+            return li;
+          })));
+          out.appendChild(el('p', { class: 'small muted', text: 'Reads were sent as they are. Anything that would change the cluster was sent as a dry run, which the API server still allows or refuses for real.' }));
+        }
         function refresh() {
           if (timer) { clearTimeout(timer); timer = null; }
           if (!panel.isConnected && panel.dataset.shown) return;      // the learner moved on: stop polling
           panel.dataset.shown = '1';
           return api('GET', '/api/live').then(render).catch(function (e) { clear(box).appendChild(el('p', { class: 'small muted', text: e.message })); });
         }
-        var panel = el('div', { class: 'panel stack' }, [el('h2', { text: 'Live cluster' }), el('p', { class: 'small muted', text: 'Optional: apply your fix to a local kind cluster and let a real API server answer the access checks.' }), box, out]);
+        var panel = el('div', { class: 'panel stack' }, [el('h2', { text: 'Live cluster' }), el('p', { class: 'small muted', text: 'Optional: apply your fix to a local kind cluster and let a real API server answer the access checks' + (s.replay ? ', or replay the attack against it.' : '.') }), box, out]);
         setTimeout(refresh, 0);
         return panel;
       }
