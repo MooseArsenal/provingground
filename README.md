@@ -20,7 +20,7 @@ against a local `kind` cluster on your own machine.
 
 Part of the MooseArsenal suite; it shares the suite's theme and conventions.
 
-![The range: six Kubernetes scenarios and seven identity puzzles](docs/screenshots/range.png)
+![The range: ten Kubernetes scenarios and seven identity puzzles](docs/screenshots/range.png)
 
 | | |
 |---|---|
@@ -39,6 +39,10 @@ Part of the MooseArsenal suite; it shares the suite's theme and conventions.
 | The open door | Unauthenticated admin console on a NodePort | T1133, T1190, T1098 |
 | Borrowed identity | SSRF reaches an unneeded service account token | T1528, T1552.001 |
 | Latest is not a version | Unpinned third-party image, root, writable | T1525, T1204.003, T1496 |
+| Every pod is a neighbour | No NetworkPolicy in front of a database | T1046, T1210 |
+| The build agent that owns the node | Container runtime socket mounted into a CI pod | T1610, T1611 |
+| The pod that asked the cloud who it was | Unrestricted egress to the cloud metadata service | T1552.005, T1078.004 |
+| The helpdesk bot that can be anyone | The `impersonate` verb on users and groups | T1548, T1078.004 |
 
 | Identity puzzle | Skill |
 | --- | --- |
@@ -79,7 +83,7 @@ Open http://127.0.0.1:8040. Progress is kept in `data/provingground.db`.
 
 - **Recon** answers are checked on the server. A wrong answer learns only that it is wrong.
 - **Detection rules** are parsed with a small Sigma subset (`contains`, `startswith`, `endswith`, `all`, `exists`; `and` / `or` / `not` / `1 of name*`). A rule passes when it fires on every attack event and on no benign one. Regular expressions are not supported, by design.
-- **Fixes** are graded by checks over the parsed manifest: pod security settings, an RBAC evaluator ("can this service account still list Secrets?"), Service exposure, NetworkPolicy, and "the workload must still exist", so deleting everything is not a fix.
+- **Fixes** are graded by checks over the parsed manifest: pod security settings, an RBAC evaluator ("can this service account still list Secrets?"), Service exposure, a NetworkPolicy evaluator ("can this pod still reach that one, or that address?"), and "the workload must still exist", so deleting everything is not a fix.
 - **IAM answers** are computed by the evaluator, not written into the content. The escalation puzzles re-run the path search against your policy.
 - Each stage is worth 100 points, less 20 per hint, with a floor of 40.
 
@@ -118,6 +122,8 @@ What live mode does and does not do:
 - This is not a cluster. Fix checks reason about the manifest; they do not prove a workload would start. Admission control, CNI behaviour and image contents are out of scope.
 - The IAM evaluator covers identity policies, permissions boundaries and role trust. It does not model resource policies, SCPs, session policies or cross-account access, and it refuses policy elements it does not understand rather than guessing.
 - The RBAC evaluator covers Roles, ClusterRoles and their bindings. It models four built-in ClusterRoles approximately (`cluster-admin`, `admin`, `edit`, `view`) and ignores aggregation.
+- The NetworkPolicy evaluator covers pod, namespace and ipBlock peers, ports and port ranges. It cannot resolve named ports, and it assumes a network plugin that enforces policy.
+- Live mode checks that the API server accepts NetworkPolicy objects but does not test connectivity; the network answers come from the offline evaluator.
 - Live mode verifies access control and admission, not exploitation: no workload runs, so it cannot show an attack succeeding or failing end to end.
 
 ## Adding content

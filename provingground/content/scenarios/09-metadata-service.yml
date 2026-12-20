@@ -1,0 +1,372 @@
+id: metadata-service
+title: The pod that asked the cloud who it was
+difficulty: 3
+summary: A media transcoder fetches any URL it is given. One of those URLs is the cloud metadata service, which hands out the node's credentials to anything that asks.
+attack:
+  - {id: T1552.005, name: Cloud Instance Metadata API}
+  - {id: T1078.004, name: Cloud Accounts}
+briefing: |
+  The media team runs "transcoder" on a managed Kubernetes cluster in a cloud
+  account. Customers submit a link to a video, the transcoder downloads it,
+  converts it, and writes the result to the "storage" service in the same
+  namespace.
+
+  Every virtual machine in the cloud can reach a metadata service at
+  169.254.169.254. It answers plain HTTP with no login, and one of the things
+  it serves is a set of temporary credentials for the role attached to the
+  machine. Kubernetes nodes are virtual machines, and by default their pods
+  can reach that address too.
+
+  The node role on this cluster can pull images, read the team's storage
+  buckets and describe the account's network. A customer has just submitted a
+  "video" whose link starts with http://169.254.169.254/.
+manifest: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: media
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: transcoder
+    namespace: media
+  spec:
+    replicas: 4
+    selector:
+      matchLabels: {app: transcoder}
+    template:
+      metadata:
+        labels: {app: transcoder}
+      spec:
+        containers:
+          - name: transcoder
+            image: registry.example.net/media/transcoder:2.11.0
+            env:
+              - name: STORAGE_URL
+                value: http://storage.media.svc.cluster.local:9000
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storage
+    namespace: media
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: {app: storage}
+    template:
+      metadata:
+        labels: {app: storage}
+      spec:
+        containers:
+          - name: storage
+            image: registry.example.net/media/storage:1.6.4
+            ports:
+              - containerPort: 9000
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: storage
+    namespace: media
+  spec:
+    selector: {app: storage}
+    ports:
+      - port: 9000
+recon:
+  intro: You are a customer. You can submit any URL and you get back whatever the transcoder downloaded, or its error message.
+  questions:
+    - id: why
+      prompt: Why can a pod reach 169.254.169.254 at all?
+      options:
+        - It cannot; the address only works on the node itself
+        - Pod traffic leaves through the node, the address is link-local to that node, and no NetworkPolicy restricts the pod's egress
+        - The pod has hostNetwork enabled
+        - The service account token grants access to it
+      answer: 1
+      explain: Pods route out through their node, and the metadata address is answered locally on every node. With no egress policy, a pod can send to any address, including that one. No Kubernetes permission is involved.
+    - id: get
+      prompt: What does the attacker get back from the metadata service?
+      options:
+        - The Kubernetes service account token of the transcoder
+        - The cluster administrator's kubeconfig
+        - Temporary cloud credentials for the role attached to the node
+        - Nothing useful without a password
+      answer: 2
+      explain: The service returns an access key, secret key and session token for the node's role. They work from anywhere on the internet until they expire, with every permission the node role has.
+    - id: host
+      prompt: "You add an egress NetworkPolicy blocking the address. A colleague later sets hostNetwork: true on the pod to fix a performance problem. What happens?"
+      options:
+        - Nothing; the policy still applies
+        - The policy stops applying, because a pod on the host network is not subject to NetworkPolicy
+        - The pod fails to start
+        - The policy becomes stricter
+      answer: 1
+      explain: NetworkPolicy applies to pod network traffic. A pod on the host network uses the node's own network identity, and policies do not cover it. That one field quietly removes the control.
+detect:
+  log_source: Cloud audit log (one record per API call in the cloud account)
+  intro: |
+    Stolen node credentials are used from wherever the attacker is. The node
+    role is normally only ever used by the nodes themselves, from addresses
+    inside the cluster's private network (10.0.0.0/16). Write a rule for the
+    role being used from anywhere else, without firing on other identities
+    doing ordinary work from the internet.
+  starter: |
+    title: Node role credentials used from outside the cluster network
+    logsource:
+      product: aws
+      service: cloudtrail
+    detection:
+      selection:
+        eventName: ListBuckets
+      condition: selection
+  hints:
+    - The starter picks one API call. The attacker made three different calls, and an engineer listing buckets is normal. The signal is which identity, and from where.
+    - "Select the identity with userIdentity.arn|contains and the role's name. A session of the node role has assumed-role/media-node-role in its ARN."
+    - "Add a filter block with sourceIPAddress|startswith for the private range, and use: selection and not filter."
+  reference: |
+    title: Node role credentials used from outside the cluster network
+    logsource:
+      product: aws
+      service: cloudtrail
+    detection:
+      selection:
+        userIdentity.arn|contains: assumed-role/media-node-role
+      filter:
+        sourceIPAddress|startswith: "10.0."
+      condition: selection and not filter
+  samples:
+    - id: e1
+      label: attack
+      note: The first thing anyone does with stolen credentials, checking whose they are
+      event:
+        eventSource: sts.amazonaws.com
+        eventName: GetCallerIdentity
+        sourceIPAddress: 203.0.113.77
+        userAgent: aws-cli/2.17.9
+        userIdentity:
+          type: AssumedRole
+          arn: "arn:aws:sts::111122223333:assumed-role/media-node-role/i-0a1b2c3d4e5f67890"
+    - id: e2
+      label: benign
+      note: A node pulling an image, from inside the cluster network
+      event:
+        eventSource: ecr.amazonaws.com
+        eventName: GetAuthorizationToken
+        sourceIPAddress: 10.0.12.34
+        userAgent: kubelet/v1.30.2
+        userIdentity:
+          type: AssumedRole
+          arn: "arn:aws:sts::111122223333:assumed-role/media-node-role/i-0a1b2c3d4e5f67890"
+    - id: e3
+      label: attack
+      note: Listing the account's storage buckets with the node's credentials
+      event:
+        eventSource: s3.amazonaws.com
+        eventName: ListBuckets
+        sourceIPAddress: 203.0.113.77
+        userAgent: aws-cli/2.17.9
+        userIdentity:
+          type: AssumedRole
+          arn: "arn:aws:sts::111122223333:assumed-role/media-node-role/i-0a1b2c3d4e5f67890"
+    - id: e4
+      label: benign
+      note: An engineer listing buckets from the office
+      event:
+        eventSource: s3.amazonaws.com
+        eventName: ListBuckets
+        sourceIPAddress: 198.51.100.8
+        userAgent: aws-cli/2.17.9
+        userIdentity:
+          type: IAMUser
+          arn: "arn:aws:iam::111122223333:user/priya"
+    - id: e5
+      label: attack
+      note: Downloading customer uploads
+      event:
+        eventSource: s3.amazonaws.com
+        eventName: GetObject
+        sourceIPAddress: 203.0.113.77
+        userAgent: aws-cli/2.17.9
+        requestParameters: {bucketName: media-customer-uploads, key: "2026/11/invoice-batch.zip"}
+        userIdentity:
+          type: AssumedRole
+          arn: "arn:aws:sts::111122223333:assumed-role/media-node-role/i-0a1b2c3d4e5f67890"
+    - id: e6
+      label: benign
+      note: Another node describing its own network interfaces
+      event:
+        eventSource: ec2.amazonaws.com
+        eventName: DescribeNetworkInterfaces
+        sourceIPAddress: 10.0.47.5
+        userAgent: aws-sdk-go/1.54.2
+        userIdentity:
+          type: AssumedRole
+          arn: "arn:aws:sts::111122223333:assumed-role/media-node-role/i-0f9e8d7c6b5a43210"
+    - id: e7
+      label: benign
+      note: The deployment pipeline, a different role, working from a hosted runner
+      event:
+        eventSource: eks.amazonaws.com
+        eventName: DescribeCluster
+        sourceIPAddress: 198.51.100.140
+        userAgent: aws-sdk-go/1.54.2
+        userIdentity:
+          type: AssumedRole
+          arn: "arn:aws:sts::111122223333:assumed-role/media-deploy/pipeline-4471"
+fix:
+  intro: |
+    Stop the transcoder reaching the metadata service, without breaking it. It
+    still needs three things: public websites on port 443 to download videos,
+    the storage service on 9000, and cluster DNS. Add an egress NetworkPolicy
+    for the transcoder.
+  hints:
+    - "Write a NetworkPolicy that selects app: transcoder with policyTypes: [Egress]. From that moment only what its egress rules list can leave the pod."
+    - "For public websites use an ipBlock of 0.0.0.0/0 with an except list. Put 169.254.0.0/16 in it; adding the private ranges as well stops the same trick against internal addresses."
+    - "DNS needs its own rule: UDP port 53 to pods labelled k8s-app: kube-dns in the kube-system namespace. Storage needs a podSelector rule on 9000."
+  checks:
+    - {id: keep-app, kind: exists, title: The transcoder still runs, target: {kind: Deployment, name: transcoder, namespace: media}}
+    - {id: keep-storage, kind: exists, title: The storage service still runs, target: {kind: Deployment, name: storage, namespace: media}}
+    - id: keep-web
+      kind: netpol_allows
+      title: The transcoder can still download from public websites
+      direction: egress
+      port: 443
+      pod: {name: transcoder, namespace: media, labels: {app: transcoder}}
+      peer: {name: public websites, ip: 198.51.100.20}
+    - id: keep-storage-path
+      kind: netpol_allows
+      title: The transcoder can still write to storage
+      direction: egress
+      port: 9000
+      pod: {name: transcoder, namespace: media, labels: {app: transcoder}}
+      peer: {name: the storage service, namespace: media, labels: {app: storage}}
+    - id: keep-dns
+      kind: netpol_allows
+      title: The transcoder can still resolve names
+      direction: egress
+      port: 53
+      protocol: UDP
+      pod: {name: transcoder, namespace: media, labels: {app: transcoder}}
+      peer: {name: cluster DNS, namespace: kube-system, labels: {k8s-app: kube-dns}}
+    - id: no-metadata
+      kind: netpol_denies
+      title: Cannot reach the cloud metadata service
+      direction: egress
+      port: 80
+      pod: {name: transcoder, namespace: media, labels: {app: transcoder}}
+      peer: {name: the metadata service at 169.254.169.254, ip: 169.254.169.254}
+    - id: no-internal
+      kind: netpol_denies
+      title: Cannot be pointed at private addresses in the cloud network
+      direction: egress
+      port: 443
+      pod: {name: transcoder, namespace: media, labels: {app: transcoder}}
+      peer: {name: a private address (10.0.12.34), ip: 10.0.12.34}
+    - {id: no-host-network, kind: pod, rule: no_host_namespaces, title: Does not use the node's network, target: {kind: Deployment, name: transcoder}}
+  reference: |
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: media
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: transcoder
+      namespace: media
+    spec:
+      replicas: 4
+      selector:
+        matchLabels: {app: transcoder}
+      template:
+        metadata:
+          labels: {app: transcoder}
+        spec:
+          automountServiceAccountToken: false
+          containers:
+            - name: transcoder
+              image: registry.example.net/media/transcoder:2.11.0
+              env:
+                - name: STORAGE_URL
+                  value: http://storage.media.svc.cluster.local:9000
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: storage
+      namespace: media
+    spec:
+      replicas: 1
+      selector:
+        matchLabels: {app: storage}
+      template:
+        metadata:
+          labels: {app: storage}
+        spec:
+          containers:
+            - name: storage
+              image: registry.example.net/media/storage:1.6.4
+              ports:
+                - containerPort: 9000
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: storage
+      namespace: media
+    spec:
+      selector: {app: storage}
+      ports:
+        - port: 9000
+    ---
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: transcoder-egress
+      namespace: media
+    spec:
+      podSelector:
+        matchLabels: {app: transcoder}
+      policyTypes: [Egress]
+      egress:
+        - to:
+            - podSelector:
+                matchLabels: {app: storage}
+          ports:
+            - protocol: TCP
+              port: 9000
+        - to:
+            - namespaceSelector:
+                matchLabels: {kubernetes.io/metadata.name: kube-system}
+              podSelector:
+                matchLabels: {k8s-app: kube-dns}
+          ports:
+            - protocol: UDP
+              port: 53
+            - protocol: TCP
+              port: 53
+        - to:
+            - ipBlock:
+                cidr: 0.0.0.0/0
+                except:
+                  - 169.254.0.0/16
+                  - 10.0.0.0/8
+                  - 172.16.0.0/12
+                  - 192.168.0.0/16
+          ports:
+            - protocol: TCP
+              port: 443
+debrief: |
+  What went wrong: two defaults met. The application fetched any address it
+  was given, and the pod was allowed to send to any address. The metadata
+  service trusts whatever can reach it, so reaching it was the whole attack.
+
+  What to carry forward:
+  - Pods can reach the node's metadata service unless something stops them. An egress NetworkPolicy is the control inside the cluster.
+  - The cloud has controls too, and they belong alongside the policy: require the session-token version of the metadata service with a hop limit of 1, so a pod's request cannot get an answer, and give workloads their own narrowly scoped role instead of leaning on the node's.
+  - Keep the node role small. Whatever it can do, any pod that reaches the metadata service can do.
+  - A pod on the host network is outside NetworkPolicy. Treat hostNetwork as a finding wherever an egress policy is doing security work.
+  - The application should refuse link-local and private addresses itself. Network policy is the second line, for the day the application's check is wrong.
+  - Node credentials used from an address outside the cluster's network is one of the highest-confidence cloud detections there is.

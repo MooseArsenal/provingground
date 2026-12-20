@@ -28,8 +28,8 @@ def test_deep_condition_is_refused_not_crashed():
 def test_health_and_overview(client):
     assert client.get("/api/health").json()["status"] == "ok"
     o = client.get("/api/overview").json()
-    assert len(o["scenarios"]) == 6 and len(o["puzzles"]) == 7
-    assert o["score"] == {"earned": 0, "total": 6 * 300 + 7 * 100}
+    assert len(o["scenarios"]) == 10 and len(o["puzzles"]) == 7
+    assert o["score"] == {"earned": 0, "total": 10 * 300 + 7 * 100}
 
 
 def test_security_headers_on_pages_and_api(client):

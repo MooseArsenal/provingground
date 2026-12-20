@@ -1,18 +1,21 @@
 """
 Read Kubernetes manifests and answer questions about them, offline.
 
-Three things live here:
+Four things live here:
 
   * a strict YAML reader for learner-supplied manifests (size- and
     count-limited, no anchors or aliases, plain mappings only);
   * an RBAC evaluator: "may this subject do this verb on this resource?",
     worked out from the Roles, ClusterRoles and bindings in the manifests;
+  * a NetworkPolicy evaluator: "would this traffic be let through?";
   * the checks a scenario uses to decide whether a fix really closes the hole
     (and still leaves the workload running).
 
 Nothing here contacts a cluster.
 """
 from __future__ import annotations
+
+import ipaddress
 
 import yaml
 
@@ -246,6 +249,128 @@ def rbac_can(objs: list[dict], who: str, verb: str, resource: str, *,
     return {"allowed": False, "via": None}
 
 
+# ── network policy ───────────────────────────────────────────────
+
+def _selects(selector, labels: dict) -> bool:
+    """A Kubernetes label selector. An empty selector selects everything."""
+    if selector is None:
+        return True
+    if not isinstance(selector, dict):
+        return False
+    want = selector.get("matchLabels")
+    if isinstance(want, dict) and any(str(labels.get(k)) != str(v) or k not in labels
+                                      for k, v in want.items()):
+        return False
+    exprs = selector.get("matchExpressions")
+    for e in exprs if isinstance(exprs, list) else []:
+        if not isinstance(e, dict):
+            return False
+        key, op = e.get("key"), e.get("operator")
+        values = [str(v) for v in e.get("values") or []] if isinstance(e.get("values"), list) else []
+        have = key in labels
+        if op == "In" and not (have and str(labels[key]) in values):
+            return False
+        if op == "NotIn" and have and str(labels[key]) in values:
+            return False
+        if op == "Exists" and not have:
+            return False
+        if op == "DoesNotExist" and have:
+            return False
+        if op not in ("In", "NotIn", "Exists", "DoesNotExist"):
+            return False
+    return True
+
+
+def _namespace_labels(objs: list[dict], name: str) -> dict:
+    labels = {"kubernetes.io/metadata.name": name}
+    for ns in find(objs, "Namespace", name):
+        extra = (ns.get("metadata") or {}).get("labels")
+        if isinstance(extra, dict):
+            labels.update(extra)
+    return labels
+
+
+def _ip_in_block(block, ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+        if addr not in ipaddress.ip_network(str(block.get("cidr")), strict=False):
+            return False
+        return not any(addr in ipaddress.ip_network(str(x), strict=False)
+                       for x in (block.get("except") or []))
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _port_allowed(ports, port: int | None, protocol: str) -> bool:
+    if not isinstance(ports, list) or not ports:
+        return True                                   # no ports listed: every port
+    if port is None:
+        return False                                  # asked about all ports, rule names some
+    for p in ports:
+        if not isinstance(p, dict) or str(p.get("protocol", "TCP")).upper() != protocol:
+            continue
+        first = p.get("port")
+        if first is None:
+            return True
+        last = p.get("endPort", first)
+        if isinstance(first, int) and isinstance(last, int) and not isinstance(first, bool):
+            if first <= port <= last:
+                return True
+    return False
+
+
+def netpol_allows(objs: list[dict], direction: str, pod: dict, peer: dict,
+                  port: int | None = None, protocol: str = "TCP") -> dict:
+    """Would NetworkPolicy let this traffic through? Returns {allowed, via}.
+
+    `pod` is the workload the policies are attached to ({namespace, labels}).
+    `peer` is the other end: another pod ({namespace, labels}) or an address
+    ({ip}). As in Kubernetes, a pod that no policy selects is open, and once
+    any policy selects it only what a rule allows gets through. An ipBlock is
+    matched against address peers only.
+    """
+    kind = "Ingress" if direction == "ingress" else "Egress"
+    ns = pod.get("namespace", "default")
+    labels = pod.get("labels") or {}
+    selecting = []
+    for np in find(objs, "NetworkPolicy", namespace=ns):
+        spec = np.get("spec") if isinstance(np.get("spec"), dict) else {}
+        types = spec.get("policyTypes")
+        if not isinstance(types, list) or not types:
+            types = ["Ingress"] + (["Egress"] if "egress" in spec else [])
+        if kind in types and _selects(spec.get("podSelector") or {}, labels):
+            selecting.append((np, spec))
+    if not selecting:
+        return {"allowed": True, "via": "no NetworkPolicy selects these pods"}
+    for np, spec in selecting:
+        rules = spec.get(direction)
+        for rule in rules if isinstance(rules, list) else []:
+            rule = rule if isinstance(rule, dict) else {}
+            if not _port_allowed(rule.get("ports"), port, protocol.upper()):
+                continue
+            peers = rule.get("from" if direction == "ingress" else "to")
+            if not isinstance(peers, list) or not peers:
+                return {"allowed": True, "via": f"NetworkPolicy/{_meta(np, 'name')} (any peer)"}
+            for pr in peers:
+                if not isinstance(pr, dict):
+                    continue
+                if "ip" in peer:
+                    ok = isinstance(pr.get("ipBlock"), dict) and _ip_in_block(pr["ipBlock"], peer["ip"])
+                elif "ipBlock" in pr:
+                    ok = False
+                else:
+                    peer_ns = peer.get("namespace", "default")
+                    if "namespaceSelector" in pr:
+                        ok = _selects(pr.get("namespaceSelector") or {}, _namespace_labels(objs, peer_ns))
+                    else:
+                        ok = peer_ns == ns
+                    ok = ok and ("podSelector" not in pr
+                                 or _selects(pr.get("podSelector") or {}, peer.get("labels") or {}))
+                if ok:
+                    return {"allowed": True, "via": f"NetworkPolicy/{_meta(np, 'name')}"}
+    return {"allowed": False, "via": None}
+
+
 # ── checks ───────────────────────────────────────────────────────
 
 _SECRET_WORDS = ("password", "passwd", "secret", "token", "apikey", "api_key",
@@ -391,6 +516,18 @@ def run_check(check: dict, objs: list[dict]) -> dict:
             return result(f"{short} can still {what} (via {got['via']})" if got["allowed"] else None)
         return result(None if got["allowed"] else
                       f"{short} can no longer {what}, which the application needs")
+    if kind in ("netpol_allows", "netpol_denies"):
+        direction = check.get("direction", "ingress")
+        pod, peer, port = check["pod"], check["peer"], check.get("port")
+        got = netpol_allows(objs, direction, pod, peer, port, check.get("protocol", "TCP"))
+        what = check.get("describe") or (
+            f"{'reach' if direction == 'egress' else 'be reached by'} "
+            f"{peer.get('ip') or peer.get('name') or 'that peer'}" + (f" on port {port}" if port else ""))
+        who = pod.get("name", "the workload")
+        if kind == "netpol_denies":
+            return result(f"{who} can still {what} ({got['via']})" if got["allowed"] else None)
+        return result(None if got["allowed"] else
+                      f"{who} can no longer {what}, which the application needs")
     if kind == "no_external_service":
         for svc in find(objs, "Service", check.get("name")):
             stype = (svc.get("spec") or {}).get("type", "ClusterIP")
