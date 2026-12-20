@@ -12,7 +12,7 @@ PUZZLES = content.puzzles()
 
 
 def test_the_catalogue_loads():
-    assert len(SCENARIOS) == 6 and len(PUZZLES) == 7
+    assert len(SCENARIOS) == 10 and len(PUZZLES) == 7
     assert {p["kind"] for p in PUZZLES.values()} == {"decide", "find", "fix", "least", "rbac"}
 
 

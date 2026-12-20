@@ -1,0 +1,284 @@
+id: impersonation
+title: The helpdesk bot that can be anyone
+difficulty: 3
+summary: A support bot was given the impersonate verb so it could check what a user is allowed to see. That verb lets it act as any user or group, including cluster administrators.
+attack:
+  - {id: T1548, name: Abuse Elevation Control Mechanism}
+  - {id: T1078.004, name: Cloud Accounts}
+briefing: |
+  The support team runs "helpdesk-bot" in the support namespace. Engineers ask
+  it questions in chat such as "why can't dana see the pods in shop?", and it
+  answers by looking at pods and events and by checking what the user in
+  question is permitted to do.
+
+  To answer that last kind of question, someone gave the bot's service account
+  the "impersonate" verb on users, groups and service accounts. With it, the
+  bot can send a request as dana and see whether it is refused.
+
+  It can also send a request as anyone else. Kubernetes has a built-in group,
+  system:masters, whose members bypass authorization entirely. The bot's token
+  is mounted in its pod, and the bot's chat plugin has a command-injection bug
+  that was reported this morning.
+manifest: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: support
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: helpdesk-bot
+    namespace: support
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata:
+    name: helpdesk-tools
+  rules:
+    - apiGroups: [""]
+      resources: ["pods", "events"]
+      verbs: ["get", "list", "watch"]
+    - apiGroups: [""]
+      resources: ["users", "groups", "serviceaccounts"]
+      verbs: ["impersonate"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata:
+    name: helpdesk-tools
+  subjects:
+    - kind: ServiceAccount
+      name: helpdesk-bot
+      namespace: support
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: helpdesk-tools
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: helpdesk-bot
+    namespace: support
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: {app: helpdesk-bot}
+    template:
+      metadata:
+        labels: {app: helpdesk-bot}
+      spec:
+        serviceAccountName: helpdesk-bot
+        containers:
+          - name: bot
+            image: registry.example.net/support/helpdesk-bot:1.12.3
+recon:
+  intro: You have a shell in the helpdesk-bot pod and its service account token.
+  questions:
+    - id: read
+      prompt: The role's first rule only reads pods and events. Why is this role still equivalent to cluster administrator?
+      options:
+        - Reading events exposes every secret
+        - The impersonate verb lets the bot act as any user or group, and the group system:masters bypasses authorization
+        - A ClusterRole always grants administrator
+        - It is not; the bot can only read
+      answer: 1
+      explain: Impersonation makes the API server treat the request as coming from the named user and groups. Naming the group system:masters is enough to be allowed everything, whatever the bot's own role says.
+    - id: how
+      prompt: How does the attacker use it with kubectl?
+      options:
+        - "kubectl --as=admin --as-group=system:masters get secrets --all-namespaces"
+        - kubectl edit clusterrole helpdesk-tools
+        - By creating a new service account and waiting for approval
+        - It needs a second, separate vulnerability
+      answer: 0
+      explain: The flags add Impersonate-User and Impersonate-Group headers to the request. The API server checks that the caller may impersonate those names, then evaluates the request as that identity.
+    - id: instead
+      prompt: The bot only needs to answer "may this user do that?". What gives it the answer without letting it act as the user?
+      options:
+        - Impersonation limited to read-only verbs
+        - Creating a SubjectAccessReview, which asks the API server to evaluate a named user's permission and returns yes or no
+        - Reading every Role and RoleBinding and working it out itself
+        - Granting the bot cluster-admin so it can see everything
+      answer: 1
+      explain: A SubjectAccessReview is a question, not an action. The caller learns whether the user would be allowed, and nothing is done as that user. Impersonation cannot be limited to read-only requests; it applies to whatever the caller sends next.
+detect:
+  log_source: Kubernetes audit log
+  intro: |
+    The audit log records impersonation: an impersonated request carries an
+    impersonatedUser block next to the real caller in user. The bot's code
+    never impersonates anyone above a normal user, and after the fix it will
+    not impersonate at all. Write a rule for the bot acting as someone else,
+    without firing on an administrator who uses impersonation legitimately.
+  starter: |
+    title: Helpdesk bot impersonating another identity
+    logsource:
+      product: kubernetes
+      service: audit
+    detection:
+      selection:
+        impersonatedUser.username|exists: true
+      condition: selection
+  hints:
+    - The starter fires on every impersonated request in the cluster, including a site reliability engineer testing what a new starter can see. Narrow it to the caller you care about.
+    - "The real caller is in user.username. The bot is system:serviceaccount:support:helpdesk-bot."
+    - Keep the exists test and add the username to the same selection, so both must be true. The bot's ordinary requests have no impersonatedUser block.
+  reference: |
+    title: Helpdesk bot impersonating another identity
+    logsource:
+      product: kubernetes
+      service: audit
+    detection:
+      selection:
+        user.username: system:serviceaccount:support:helpdesk-bot
+        impersonatedUser.username|exists: true
+      condition: selection
+  samples:
+    - id: e1
+      label: attack
+      note: The bot's token used as a member of system:masters to list every secret
+      event:
+        verb: list
+        user: {username: "system:serviceaccount:support:helpdesk-bot"}
+        impersonatedUser: {username: admin, groups: ["system:masters", "system:authenticated"]}
+        userAgent: kubectl/v1.30.2
+        sourceIPs: ["10.244.4.19"]
+        objectRef: {resource: secrets}
+        requestURI: /api/v1/secrets?limit=500
+        responseStatus: {code: 200}
+    - id: e2
+      label: benign
+      note: The bot looking at pods to answer a question
+      event:
+        verb: list
+        user: {username: "system:serviceaccount:support:helpdesk-bot"}
+        userAgent: helpdesk-bot/1.12.3
+        sourceIPs: ["10.244.4.19"]
+        objectRef: {resource: pods, namespace: shop}
+        responseStatus: {code: 200}
+    - id: e3
+      label: attack
+      note: The same token, as system:masters, binding cluster-admin to a new account
+      event:
+        verb: create
+        user: {username: "system:serviceaccount:support:helpdesk-bot"}
+        impersonatedUser: {username: admin, groups: ["system:masters", "system:authenticated"]}
+        userAgent: kubectl/v1.30.2
+        sourceIPs: ["10.244.4.19"]
+        objectRef: {resource: clusterrolebindings, apiGroup: rbac.authorization.k8s.io, name: metrics-reader-global}
+        responseStatus: {code: 201}
+    - id: e4
+      label: benign
+      note: A site reliability engineer checking what a new starter can see
+      event:
+        verb: get
+        user: {username: "oidc:priya@example.org"}
+        impersonatedUser: {username: "oidc:dana@example.org", groups: ["shop-developers", "system:authenticated"]}
+        userAgent: kubectl/v1.30.2
+        sourceIPs: ["203.0.113.40"]
+        objectRef: {resource: pods, namespace: shop}
+        responseStatus: {code: 200}
+    - id: e5
+      label: benign
+      note: The bot asking the API server a permission question the safe way
+      event:
+        verb: create
+        user: {username: "system:serviceaccount:support:helpdesk-bot"}
+        userAgent: helpdesk-bot/1.12.3
+        sourceIPs: ["10.244.4.19"]
+        objectRef: {resource: subjectaccessreviews, apiGroup: authorization.k8s.io}
+        responseStatus: {code: 201}
+    - id: e6
+      label: benign
+      note: The scheduler doing its job
+      event:
+        verb: watch
+        user: {username: "system:kube-scheduler"}
+        userAgent: kube-scheduler/v1.30.2
+        sourceIPs: ["172.18.0.2"]
+        objectRef: {resource: pods}
+        responseStatus: {code: 200}
+fix:
+  intro: |
+    Take away the bot's ability to act as anyone, and give it the safe way to
+    answer permission questions instead. It must still be able to read pods
+    and events across the cluster.
+  hints:
+    - Delete the rule that grants impersonate. There is no way to narrow that verb to harmless requests.
+    - "Add a rule for the API group authorization.k8s.io, resource subjectaccessreviews, verb create. That resource is cluster-scoped, so it belongs in the ClusterRole."
+    - Leave the read rule for pods and events as it is; the bot's ordinary work depends on it.
+  checks:
+    - {id: keep-app, kind: exists, title: The bot still runs, target: {kind: Deployment, name: helpdesk-bot, namespace: support}}
+    - {id: keep-pods, kind: rbac_allows, title: Can still list pods across the cluster, subject: "system:serviceaccount:support:helpdesk-bot", verb: list, resource: pods, namespace: null}
+    - {id: keep-events, kind: rbac_allows, title: Can still read events across the cluster, subject: "system:serviceaccount:support:helpdesk-bot", verb: list, resource: events, namespace: null}
+    - {id: ask-safely, kind: rbac_allows, title: Can ask the API server whether a user is allowed to do something, subject: "system:serviceaccount:support:helpdesk-bot", verb: create, resource: subjectaccessreviews, group: authorization.k8s.io, namespace: null}
+    - {id: no-users, kind: rbac_denies, title: Cannot impersonate users, subject: "system:serviceaccount:support:helpdesk-bot", verb: impersonate, resource: users, namespace: null}
+    - {id: no-groups, kind: rbac_denies, title: Cannot impersonate groups, subject: "system:serviceaccount:support:helpdesk-bot", verb: impersonate, resource: groups, namespace: null}
+    - {id: no-sas, kind: rbac_denies, title: Cannot impersonate service accounts, subject: "system:serviceaccount:support:helpdesk-bot", verb: impersonate, resource: serviceaccounts, namespace: null}
+    - {id: no-secrets, kind: rbac_denies, title: Cannot read Secrets, subject: "system:serviceaccount:support:helpdesk-bot", verb: list, resource: secrets, namespace: null}
+  reference: |
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: support
+    ---
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: helpdesk-bot
+      namespace: support
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata:
+      name: helpdesk-tools
+    rules:
+      - apiGroups: [""]
+        resources: ["pods", "events"]
+        verbs: ["get", "list", "watch"]
+      - apiGroups: ["authorization.k8s.io"]
+        resources: ["subjectaccessreviews"]
+        verbs: ["create"]
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata:
+      name: helpdesk-tools
+    subjects:
+      - kind: ServiceAccount
+        name: helpdesk-bot
+        namespace: support
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: helpdesk-tools
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: helpdesk-bot
+      namespace: support
+    spec:
+      replicas: 1
+      selector:
+        matchLabels: {app: helpdesk-bot}
+      template:
+        metadata:
+          labels: {app: helpdesk-bot}
+        spec:
+          serviceAccountName: helpdesk-bot
+          containers:
+            - name: bot
+              image: registry.example.net/support/helpdesk-bot:1.12.3
+debrief: |
+  What went wrong: a verb was granted for one narrow use and its full meaning
+  was missed. Reviewers looked for wildcards and for secrets, saw neither, and
+  passed a role that could become anyone.
+
+  What to carry forward:
+  - Some RBAC verbs are administrator in disguise. impersonate, escalate and bind, and create on pods in a namespace with powerful service accounts, each lead to full control without a wildcard in sight.
+  - Impersonation cannot be scoped to safe requests. It can be scoped to particular names with resourceNames, which is the only acceptable form, and never to groups in general.
+  - When a tool needs to know whether someone is allowed to do something, the answer is a SubjectAccessReview. It asks; it does not act.
+  - The audit log records both identities. An impersonatedUser block on a request from a service account is rare enough to alert on everywhere.
+  - Search for these verbs across every Role and ClusterRole. A single grep for "impersonate" is one of the cheapest cluster reviews there is.

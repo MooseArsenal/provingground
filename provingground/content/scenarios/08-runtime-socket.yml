@@ -1,0 +1,240 @@
+id: runtime-socket
+title: The build agent that owns the node
+difficulty: 2
+summary: A CI build agent mounts the node's container runtime socket so it can build images. Anyone who can run a build can start any container on the node.
+attack:
+  - {id: T1610, name: Deploy Container}
+  - {id: T1611, name: Escape to Host}
+briefing: |
+  The platform team runs "build-agent" in the build namespace. It picks up
+  jobs from the CI server and builds container images. To do that the easy
+  way, it was given the node's own container runtime: the socket at
+  /var/run/docker.sock is mounted into the pod, and the agent runs as root so
+  it can use it.
+
+  The pod is not privileged, and its spec looks unremarkable next to one that
+  is. The socket makes that irrelevant. Whoever can talk to it can ask the
+  node's runtime to start a new container with any settings at all, including
+  privileged, with the node's filesystem mounted. That request never passes
+  through the Kubernetes API, so admission control and the audit log never
+  see it.
+
+  Build jobs run whatever the repository's build script says. Yesterday a
+  contractor's pull request changed one.
+manifest: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: build
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: build-agent
+    namespace: build
+  spec:
+    replicas: 3
+    selector:
+      matchLabels: {app: build-agent}
+    template:
+      metadata:
+        labels: {app: build-agent}
+      spec:
+        containers:
+          - name: agent
+            image: registry.example.net/ci/build-agent:3.8.1
+            env:
+              - name: DOCKER_HOST
+                value: unix:///var/run/docker.sock
+            securityContext:
+              runAsUser: 0
+            volumeMounts:
+              - name: runtime
+                mountPath: /var/run/docker.sock
+        volumes:
+          - name: runtime
+            hostPath:
+              path: /var/run/docker.sock
+recon:
+  intro: You can open a pull request, and the CI system will run its build script inside a build-agent pod.
+  questions:
+    - id: what
+      prompt: "The pod is not privileged. What does the mounted socket let a process inside it do?"
+      options:
+        - Read container logs on the node, and nothing else
+        - Ask the node's runtime to start any container with any settings, including privileged with the node's filesystem mounted
+        - Only build images; the runtime refuses other requests from pods
+        - Restart the kubelet
+      answer: 1
+      explain: The socket is the runtime's full control interface. The runtime does not know or care that the caller is inside a pod; it starts whatever it is asked to, as root on the node.
+    - id: seen
+      prompt: The attacker starts a privileged container through the socket. Which Kubernetes control sees that container being created?
+      options:
+        - Pod Security Admission rejects it
+        - The API server's audit log records it
+        - RBAC denies it, because the build agent's service account cannot create pods
+        - None of them, because the request goes to the node's runtime and never reaches the Kubernetes API
+      answer: 3
+      explain: Admission, RBAC and the audit log all sit in front of the Kubernetes API. A container started directly on the runtime bypasses every one of them, and does not even appear in "kubectl get pods".
+    - id: instead
+      prompt: Which change removes the problem while still letting the agent build images?
+      options:
+        - Mount the socket read-only
+        - Use a builder that runs without the node's runtime, as an unprivileged user inside the pod
+        - Move the agent to its own namespace
+        - Add a memory limit
+      answer: 1
+      explain: A read-only mount does not help; the socket is used by writing requests to it, and the mount flag does not stop that. Rootless builders such as BuildKit in rootless mode or Kaniko build images inside the pod with no access to the node.
+detect:
+  log_source: Runtime events (process starts inside containers, from a node sensor)
+  intro: |
+    Because the Kubernetes audit log cannot see this attack, detection has to
+    come from the node. A runtime sensor reports each process started inside a
+    container. Normal builds use the same tool the attacker does, so the rule
+    has to look at what was asked for, and it should only cover the build
+    namespace.
+  starter: |
+    title: Container escape through the build agent
+    logsource:
+      product: linux
+      category: process_creation
+    detection:
+      selection:
+        proc.name: docker
+      condition: selection
+  hints:
+    - Every normal build runs docker. The starter fires on all of them, and misses the attack that used curl against the socket instead.
+    - "Look at proc.cmdline. Both attacks ask for a privileged container; the contains modifier ignores case, so one word covers the flag and the API field."
+    - "Add k8s.ns: build to the same selection so the rule stays quiet for node agents elsewhere that are privileged by design."
+  reference: |
+    title: Container escape through the build agent
+    logsource:
+      product: linux
+      category: process_creation
+    detection:
+      selection:
+        k8s.ns: build
+        proc.cmdline|contains:
+          - privileged
+          - "/:/host"
+      condition: selection
+  samples:
+    - id: e1
+      label: benign
+      note: A normal image build
+      event:
+        k8s: {ns: build, pod: build-agent-6d5f8b-7hjkl}
+        container: {name: agent, image: "registry.example.net/ci/build-agent:3.8.1"}
+        user: {name: root}
+        proc: {name: docker, cmdline: "docker build -t registry.example.net/shop/cart:1.4.2 ."}
+    - id: e2
+      label: attack
+      note: The changed build script starting a privileged container with the node's root mounted
+      event:
+        k8s: {ns: build, pod: build-agent-6d5f8b-7hjkl}
+        container: {name: agent, image: "registry.example.net/ci/build-agent:3.8.1"}
+        user: {name: root}
+        proc: {name: docker, cmdline: "docker run -d --privileged --pid=host -v /:/host registry.example.net/mirror/alpine:3.20 chroot /host sh -c 'cat /etc/kubernetes/kubelet.conf'"}
+    - id: e3
+      label: benign
+      note: Pushing the built image
+      event:
+        k8s: {ns: build, pod: build-agent-6d5f8b-2wsxc}
+        container: {name: agent, image: "registry.example.net/ci/build-agent:3.8.1"}
+        user: {name: root}
+        proc: {name: docker, cmdline: "docker push registry.example.net/shop/cart:1.4.2"}
+    - id: e4
+      label: attack
+      note: The same result without the docker client, by posting to the socket directly
+      event:
+        k8s: {ns: build, pod: build-agent-6d5f8b-7hjkl}
+        container: {name: agent, image: "registry.example.net/ci/build-agent:3.8.1"}
+        user: {name: root}
+        proc: {name: curl, cmdline: "curl -s --unix-socket /var/run/docker.sock -X POST -H 'Content-Type: application/json' -d '{\"Image\":\"alpine:3.20\",\"HostConfig\":{\"Privileged\":true,\"Binds\":[\"/:/mnt\"]}}' http://localhost/containers/create"}
+    - id: e5
+      label: benign
+      note: A build step running the linter in a throwaway container
+      event:
+        k8s: {ns: build, pod: build-agent-6d5f8b-2wsxc}
+        container: {name: agent, image: "registry.example.net/ci/build-agent:3.8.1"}
+        user: {name: root}
+        proc: {name: docker, cmdline: "docker run --rm registry.example.net/ci/lint:2.1.0 make lint"}
+    - id: e6
+      label: benign
+      note: A node agent in another namespace that is privileged by design
+      event:
+        k8s: {ns: kube-system, pod: node-exporter-x8k2d}
+        container: {name: exporter, image: "registry.example.net/mirror/node-exporter:1.8.1"}
+        user: {name: root}
+        proc: {name: sh, cmdline: "sh -c 'echo privileged-collector-start; exec /bin/node_exporter --path.rootfs=/host'"}
+fix:
+  intro: |
+    Take the node's runtime away from the build agent. The team has agreed to
+    switch to a rootless builder, which the same image supports with
+    BUILDER=rootless. The agent must keep running.
+  hints:
+    - Delete the hostPath volume and its volumeMount. A read-only mount is not enough; the socket still accepts requests.
+    - "The agent no longer needs root. Set runAsNonRoot: true and a non-zero runAsUser in the container's securityContext, and remove DOCKER_HOST."
+    - "Finish the hardening: allowPrivilegeEscalation: false and capabilities.drop: [ALL]. A build workspace can be an emptyDir volume."
+  checks:
+    - {id: keep, kind: exists, title: The build agent still runs, target: {kind: Deployment, name: build-agent, namespace: build}}
+    - {id: no-socket, kind: pod, rule: no_host_path, title: Nothing is mounted from the node, target: {kind: Deployment, name: build-agent}}
+    - {id: non-root, kind: pod, rule: run_as_non_root, title: Runs as a non-root user, target: {kind: Deployment, name: build-agent}}
+    - {id: unprivileged, kind: pod, rule: not_privileged, title: Not privileged, target: {kind: Deployment, name: build-agent}}
+    - {id: no-escalation, kind: pod, rule: no_privilege_escalation, title: Cannot gain privileges, target: {kind: Deployment, name: build-agent}}
+    - {id: drop-caps, kind: pod, rule: drop_all_capabilities, title: Drops all capabilities, target: {kind: Deployment, name: build-agent}}
+  reference: |
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: build
+      labels:
+        pod-security.kubernetes.io/enforce: restricted
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: build-agent
+      namespace: build
+    spec:
+      replicas: 3
+      selector:
+        matchLabels: {app: build-agent}
+      template:
+        metadata:
+          labels: {app: build-agent}
+        spec:
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: agent
+              image: registry.example.net/ci/build-agent:3.8.1
+              env:
+                - name: BUILDER
+                  value: rootless
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: workspace
+                  mountPath: /workspace
+          volumes:
+            - name: workspace
+              emptyDir: {}
+debrief: |
+  What went wrong: the pod was handed the node's container runtime to solve
+  an image-building problem. The pod spec looked safe because none of the
+  usual warning signs were set, but the socket is a way to create containers
+  that have all of them.
+
+  What to carry forward:
+  - A mounted runtime socket (docker.sock, containerd.sock, crio.sock) is equivalent to root on the node. Mounting it read-only changes nothing.
+  - Containers started through the socket never touch the Kubernetes API. Admission policy, RBAC and the audit log are all bypassed, and the container does not show up as a pod.
+  - Pod Security Admission at the baseline level refuses hostPath volumes outright, which stops this at deploy time. The restricted level also requires the non-root settings used in the fix.
+  - CI runners execute code from whoever can open a pull request. Treat them as running untrusted code, and give them nothing on the node.
+  - When the control plane cannot see an attack, detection has to come from the node. A runtime sensor that reports process starts is the only place this one was visible.

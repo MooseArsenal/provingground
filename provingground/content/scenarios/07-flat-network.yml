@@ -1,0 +1,351 @@
+id: flat-network
+title: Every pod is a neighbour
+difficulty: 2
+summary: The ledger database accepts connections from any pod in the cluster, because nothing says otherwise.
+attack:
+  - {id: T1046, name: Network Service Discovery}
+  - {id: T1210, name: Exploitation of Remote Services}
+briefing: |
+  The finance team runs "ledger-api" and its PostgreSQL database "ledger-db"
+  in the data namespace. The database has a password, and the team considers
+  it internal because its Service is a ClusterIP with no route from outside.
+
+  Inside the cluster there is no such thing as internal by default. With no
+  NetworkPolicy, every pod can open a connection to every other pod, in any
+  namespace. A ClusterIP keeps the internet out. It does nothing about the
+  four hundred other pods already inside.
+
+  Last night an image-processing pod in the web namespace was taken over
+  through a known bug. It has no credentials worth stealing, so the attacker
+  started looking at what it could reach.
+manifest: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: data
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger-api
+    namespace: data
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: {app: ledger-api}
+    template:
+      metadata:
+        labels: {app: ledger-api}
+      spec:
+        containers:
+          - name: api
+            image: registry.example.net/finance/ledger-api:5.3.1
+            ports:
+              - containerPort: 8080
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: ledger-db
+    namespace: data
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: {app: ledger-db}
+    template:
+      metadata:
+        labels: {app: ledger-db}
+      spec:
+        containers:
+          - name: postgres
+            image: registry.example.net/mirror/postgres:16.3
+            ports:
+              - containerPort: 5432
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: ledger-db
+    namespace: data
+  spec:
+    selector: {app: ledger-db}
+    ports:
+      - port: 5432
+recon:
+  intro: You control one unprivileged pod in the web namespace. It has no service account permissions and no secrets.
+  questions:
+    - id: reach
+      prompt: Can your pod in the web namespace open a TCP connection to ledger-db on port 5432?
+      options:
+        - No, a ClusterIP Service is only reachable from its own namespace
+        - No, pods in different namespaces are on separate networks
+        - Yes, with no NetworkPolicy every pod can reach every other pod
+        - Only if you first obtain a service account token
+      answer: 2
+      explain: Namespaces group objects for naming and access control. They are not network boundaries. Until a NetworkPolicy selects a pod, it accepts traffic from anywhere in the cluster.
+    - id: find
+      prompt: How would you find the database from inside your pod?
+      options:
+        - You cannot; Service names are secret
+        - Cluster DNS answers for ledger-db.data.svc.cluster.local, and Service names are easy to guess or enumerate
+        - Only by reading the Kubernetes API with an administrator token
+        - By asking the node's kubelet for a list
+      answer: 1
+      explain: Cluster DNS resolves every Service for every pod. Predictable names, DNS enumeration and a port scan of the pod network all work without touching the Kubernetes API.
+    - id: default
+      prompt: You add one NetworkPolicy that selects ledger-db and allows ingress from ledger-api. What happens to traffic from other pods to ledger-db?
+      options:
+        - Nothing changes; policies only ever add access
+        - It is refused, because a pod selected by any ingress policy accepts only what a policy allows
+        - It is refused for the whole cluster, in every namespace
+        - It is logged but still delivered
+      answer: 1
+      explain: Policies are allow-lists. The first policy that selects a pod flips that pod from open to closed for that direction, and everything not allowed by some policy is dropped. Pods no policy selects stay open, which is why a namespace-wide default deny matters.
+detect:
+  log_source: Network flow log (one record per connection, from the cluster's network plugin)
+  intro: |
+    Flow records show who connected to whom. In normal operation exactly one
+    workload talks to the database. Write a rule that fires when anything else
+    does, without firing on the API doing its job or on the rest of the
+    namespace's traffic.
+  starter: |
+    title: Unexpected connection to the ledger database
+    logsource:
+      product: kubernetes
+      service: flow
+    detection:
+      selection:
+        destination.port: 5432
+      condition: selection
+  hints:
+    - The starter fires every time the API queries its own database. Port alone cannot tell a legitimate client from an intruder.
+    - Select on where the connection is going (destination.workload and destination.namespace), then write a second block named filter for the one source that is allowed.
+    - "Join them as: selection and not filter. The second attack event is on port 22, so do not pin the rule to 5432."
+  reference: |
+    title: Unexpected connection to the ledger database
+    logsource:
+      product: kubernetes
+      service: flow
+    detection:
+      selection:
+        destination.namespace: data
+        destination.workload: ledger-db
+      filter:
+        source.namespace: data
+        source.workload: ledger-api
+      condition: selection and not filter
+  samples:
+    - id: e1
+      label: attack
+      note: The compromised pod in web connecting to the database
+      event:
+        verdict: forwarded
+        protocol: TCP
+        source: {namespace: web, workload: thumbnailer, pod: thumbnailer-6c7d9f-x2x4q, ip: 10.244.2.17}
+        destination: {namespace: data, workload: ledger-db, pod: ledger-db-0, ip: 10.244.1.9, port: 5432}
+    - id: e2
+      label: benign
+      note: The API querying its database
+      event:
+        verdict: forwarded
+        protocol: TCP
+        source: {namespace: data, workload: ledger-api, pod: ledger-api-7b8c6d-k9p2m, ip: 10.244.1.21}
+        destination: {namespace: data, workload: ledger-db, pod: ledger-db-0, ip: 10.244.1.9, port: 5432}
+    - id: e3
+      label: attack
+      note: The same pod probing the database pod for other open ports
+      event:
+        verdict: forwarded
+        protocol: TCP
+        source: {namespace: web, workload: thumbnailer, pod: thumbnailer-6c7d9f-x2x4q, ip: 10.244.2.17}
+        destination: {namespace: data, workload: ledger-db, pod: ledger-db-0, ip: 10.244.1.9, port: 22}
+    - id: e4
+      label: benign
+      note: The gateway forwarding a customer request to the API
+      event:
+        verdict: forwarded
+        protocol: TCP
+        source: {namespace: ingress, workload: gateway, pod: gateway-5f6b7c-q8r7t, ip: 10.244.0.14}
+        destination: {namespace: data, workload: ledger-api, pod: ledger-api-7b8c6d-k9p2m, ip: 10.244.1.21, port: 8080}
+    - id: e5
+      label: benign
+      note: The database pod resolving a name
+      event:
+        verdict: forwarded
+        protocol: UDP
+        source: {namespace: data, workload: ledger-db, pod: ledger-db-0, ip: 10.244.1.9}
+        destination: {namespace: kube-system, workload: coredns, pod: coredns-76f75df574-2bxvw, ip: 10.244.0.3, port: 53}
+    - id: e6
+      label: benign
+      note: A payments service talking to its own, unrelated PostgreSQL
+      event:
+        verdict: forwarded
+        protocol: TCP
+        source: {namespace: payments, workload: settlement, pod: settlement-84d5c-m3n6v, ip: 10.244.3.30}
+        destination: {namespace: payments, workload: settlement-db, pod: settlement-db-0, ip: 10.244.3.31, port: 5432}
+fix:
+  intro: |
+    Close the data namespace to everything except the traffic it needs:
+    ledger-api reaches ledger-db on 5432, and the gateway in the ingress
+    namespace reaches ledger-api on 8080. Add NetworkPolicy objects; the
+    workloads themselves do not need to change.
+  hints:
+    - "Start with a policy in data whose podSelector is {} and whose policyTypes is [Ingress], with no ingress rules. That closes every pod in the namespace."
+    - "Add a second policy selecting app: ledger-db that allows ingress from a podSelector matching app: ledger-api, on port 5432 only."
+    - "The gateway is in another namespace, so its rule needs a namespaceSelector. Every namespace carries the label kubernetes.io/metadata.name with its own name as the value."
+  checks:
+    - {id: keep-db, kind: exists, title: The database still runs, target: {kind: Deployment, name: ledger-db, namespace: data}}
+    - {id: keep-api, kind: exists, title: The API still runs, target: {kind: Deployment, name: ledger-api, namespace: data}}
+    - id: keep-api-to-db
+      kind: netpol_allows
+      title: The API can still reach the database on 5432
+      direction: ingress
+      port: 5432
+      pod: {name: ledger-db, namespace: data, labels: {app: ledger-db}}
+      peer: {name: ledger-api, namespace: data, labels: {app: ledger-api}}
+    - id: keep-gateway
+      kind: netpol_allows
+      title: The gateway can still reach the API on 8080
+      direction: ingress
+      port: 8080
+      pod: {name: ledger-api, namespace: data, labels: {app: ledger-api}}
+      peer: {name: the gateway, namespace: ingress, labels: {app: gateway}}
+    - {id: default-deny, kind: default_deny_ingress, title: The namespace denies ingress by default, namespace: data}
+    - id: db-other-namespace
+      kind: netpol_denies
+      title: Pods in other namespaces cannot reach the database
+      direction: ingress
+      port: 5432
+      pod: {name: ledger-db, namespace: data, labels: {app: ledger-db}}
+      peer: {name: a pod in the web namespace, namespace: web, labels: {app: thumbnailer}}
+    - id: db-same-namespace
+      kind: netpol_denies
+      title: Other pods in the same namespace cannot reach the database
+      direction: ingress
+      port: 5432
+      pod: {name: ledger-db, namespace: data, labels: {app: ledger-db}}
+      peer: {name: another pod in data, namespace: data, labels: {app: report-job}}
+    - id: db-other-ports
+      kind: netpol_denies
+      title: The API reaches the database on 5432 and nothing else
+      direction: ingress
+      port: 22
+      pod: {name: ledger-db, namespace: data, labels: {app: ledger-db}}
+      peer: {name: ledger-api, namespace: data, labels: {app: ledger-api}}
+    - id: api-not-open
+      kind: netpol_denies
+      title: Pods in other namespaces cannot reach the API directly
+      direction: ingress
+      port: 8080
+      pod: {name: ledger-api, namespace: data, labels: {app: ledger-api}}
+      peer: {name: a pod in the web namespace, namespace: web, labels: {app: thumbnailer}}
+  reference: |
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: data
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: ledger-api
+      namespace: data
+    spec:
+      replicas: 2
+      selector:
+        matchLabels: {app: ledger-api}
+      template:
+        metadata:
+          labels: {app: ledger-api}
+        spec:
+          containers:
+            - name: api
+              image: registry.example.net/finance/ledger-api:5.3.1
+              ports:
+                - containerPort: 8080
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: ledger-db
+      namespace: data
+    spec:
+      replicas: 1
+      selector:
+        matchLabels: {app: ledger-db}
+      template:
+        metadata:
+          labels: {app: ledger-db}
+        spec:
+          containers:
+            - name: postgres
+              image: registry.example.net/mirror/postgres:16.3
+              ports:
+                - containerPort: 5432
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: ledger-db
+      namespace: data
+    spec:
+      selector: {app: ledger-db}
+      ports:
+        - port: 5432
+    ---
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: default-deny-ingress
+      namespace: data
+    spec:
+      podSelector: {}
+      policyTypes: [Ingress]
+    ---
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: ledger-db-from-api
+      namespace: data
+    spec:
+      podSelector:
+        matchLabels: {app: ledger-db}
+      policyTypes: [Ingress]
+      ingress:
+        - from:
+            - podSelector:
+                matchLabels: {app: ledger-api}
+          ports:
+            - protocol: TCP
+              port: 5432
+    ---
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: ledger-api-from-gateway
+      namespace: data
+    spec:
+      podSelector:
+        matchLabels: {app: ledger-api}
+      policyTypes: [Ingress]
+      ingress:
+        - from:
+            - namespaceSelector:
+                matchLabels: {kubernetes.io/metadata.name: ingress}
+              podSelector:
+                matchLabels: {app: gateway}
+          ports:
+            - protocol: TCP
+              port: 8080
+debrief: |
+  What went wrong: the database was treated as internal because nothing
+  outside the cluster could reach it. One compromised pod anywhere in the
+  cluster was enough to reach it, and a database password is one leaked
+  environment variable away from being the only control.
+
+  What to carry forward:
+  - Kubernetes networking is flat until you say otherwise. Namespaces are not network boundaries.
+  - Start every namespace with a default-deny ingress policy, then add the specific paths the application needs. A path nobody wrote down is a path nobody needs.
+  - In a "from" entry, a namespaceSelector and a podSelector in the same list item mean both must match. As two separate items they mean either, which is a much wider rule and an easy mistake.
+  - NetworkPolicy is enforced by the network plugin. On a plugin that does not implement it, policies are accepted and silently do nothing, so test that a blocked connection really fails.
+  - Flow logs make the allowed set visible. One workload talking to a database is normal; a second one is an alert.
