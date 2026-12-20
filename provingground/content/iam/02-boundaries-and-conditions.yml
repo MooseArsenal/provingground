@@ -1,0 +1,84 @@
+id: boundaries-and-conditions
+title: Boundaries, NotAction and MFA
+kind: decide
+difficulty: 2
+summary: Three features that change the answer without looking like they do.
+briefing: |
+  Three identities, each using a feature people misread:
+
+  - Raj, a contractor, has an administrator policy and a permissions boundary.
+    A boundary grants nothing. It is a ceiling: a request must be allowed by
+    the identity policy and by the boundary.
+  - ops-bot has a policy written with NotAction, which allows everything
+    except what it lists.
+  - Mei's policy denies everything when MFA is not present, using
+    BoolIfExists. Requests signed with a long-lived access key carry no MFA
+    information at all. Read "IfExists" carefully.
+
+  Where a request has context (such as MFA), it is shown with the question.
+account:
+  id: "111122223333"
+  policies:
+    administrator:
+      Version: "2012-10-17"
+      Statement:
+        - {Sid: Everything, Effect: Allow, Action: "*", Resource: "*"}
+    contractor-boundary:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: ReadS3AndWriteLogs
+          Effect: Allow
+          Action: ["s3:Get*", "s3:List*", "logs:*"]
+          Resource: "*"
+    everything-but-iam:
+      Version: "2012-10-17"
+      Statement:
+        - {Sid: NotIam, Effect: Allow, NotAction: "iam:*", Resource: "*"}
+    finance-reports:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: Reports
+          Effect: Allow
+          Action: "s3:*"
+          Resource: ["arn:aws:s3:::finance-reports", "arn:aws:s3:::finance-reports/*"]
+        - Sid: OwnHomeFolder
+          Effect: Allow
+          Action: "s3:GetObject"
+          Resource: "arn:aws:s3:::home/${aws:username}/*"
+    require-mfa:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: DenyWithoutMfa
+          Effect: Deny
+          Action: "*"
+          Resource: "*"
+          Condition:
+            BoolIfExists:
+              "aws:MultiFactorAuthPresent": "false"
+  users:
+    raj:
+      policies: [administrator]
+      boundary: contractor-boundary
+    ops-bot:
+      policies: [everything-but-iam]
+    mei:
+      policies: [finance-reports, require-mfa]
+questions:
+  - {id: q1, principal: user/raj, action: "s3:GetObject", resource: "arn:aws:s3:::app-data/a.txt"}
+  - {id: q2, principal: user/raj, action: "iam:CreateUser", resource: "*"}
+  - {id: q3, principal: user/raj, action: "s3:PutObject", resource: "arn:aws:s3:::app-data/a.txt"}
+  - {id: q4, principal: user/ops-bot, action: "ec2:TerminateInstances", resource: "*"}
+  - {id: q5, principal: user/ops-bot, action: "iam:CreateAccessKey", resource: "arn:aws:iam::111122223333:user/mei"}
+  - {id: q6, principal: user/mei, action: "s3:GetObject", resource: "arn:aws:s3:::finance-reports/q4.pdf", context: {"aws:MultiFactorAuthPresent": "true"}}
+  - {id: q7, principal: user/mei, action: "s3:GetObject", resource: "arn:aws:s3:::finance-reports/q4.pdf", context: {"aws:MultiFactorAuthPresent": "false"}}
+  - {id: q8, principal: user/mei, action: "s3:GetObject", resource: "arn:aws:s3:::finance-reports/q4.pdf"}
+  - {id: q9, principal: user/mei, action: "s3:GetObject", resource: "arn:aws:s3:::home/raj/notes.txt", context: {"aws:MultiFactorAuthPresent": "true"}}
+hints:
+  - "For Raj, ask two questions per request: does the administrator policy allow it (always yes), and does the boundary allow it?"
+  - NotAction with Allow means "allow everything that is not on this list". ops-bot can do almost anything outside IAM.
+  - "BoolIfExists is true when the key matches, and also when the key is missing. q8 has no MFA key at all, so the condition holds and the Deny applies. The policy variable ${aws:username} becomes the caller's own name."
+debrief: |
+  - A permissions boundary is an upper limit. Administrator plus a narrow boundary equals the narrow boundary.
+  - Allow with NotAction is one of the broadest grants you can write. ops-bot cannot touch IAM, but it can terminate every instance and read every bucket. Prefer naming what is allowed.
+  - "IfExists" makes a condition true when the key is absent. On a Deny that is the safe choice: access-key requests with no MFA information are denied too. With plain Bool they would slip through.
+  - Policy variables scope one statement to many users. mei can read home/mei/ and nobody else's folder, without a policy per user.

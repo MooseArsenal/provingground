@@ -1,0 +1,85 @@
+id: fix-passrole
+title: Close the pipeline's path to administrator
+kind: fix
+difficulty: 2
+summary: The deploy pipeline can make itself administrator. Rewrite its policy so it can still deploy and cannot escalate.
+briefing: |
+  The CI pipeline deploys Lambda functions. Each function runs as the role
+  lambda-basic, which can only write logs. The pipeline's policy lets it pass
+  any role, including lambda-admin.
+
+  Rewrite the ci-deploy policy. The pipeline must still be able to create and
+  invoke functions and pass lambda-basic to them. After your change there must
+  be no path from the pipeline to administrator.
+editable: ci-deploy
+close_paths_from: [user/ci-deployer]
+must_allow:
+  - {principal: user/ci-deployer, action: "lambda:CreateFunction", resource: "arn:aws:lambda:eu-west-1:111122223333:function:orders-export"}
+  - {principal: user/ci-deployer, action: "lambda:InvokeFunction", resource: "arn:aws:lambda:eu-west-1:111122223333:function:orders-export"}
+  - {principal: user/ci-deployer, action: "iam:PassRole", resource: "arn:aws:iam::111122223333:role/lambda-basic"}
+account:
+  id: "111122223333"
+  policies:
+    administrator:
+      Version: "2012-10-17"
+      Statement:
+        - {Sid: Everything, Effect: Allow, Action: "*", Resource: "*"}
+    write-logs:
+      Version: "2012-10-17"
+      Statement:
+        - {Sid: Logs, Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: "*"}
+    ci-deploy:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: DeployFunctions
+          Effect: Allow
+          Action: ["lambda:CreateFunction", "lambda:UpdateFunctionCode", "lambda:InvokeFunction"]
+          Resource: "*"
+        - Sid: PassAnyRole
+          Effect: Allow
+          Action: "iam:PassRole"
+          Resource: "*"
+  users:
+    ci-deployer: {policies: [ci-deploy]}
+  roles:
+    lambda-admin:
+      note: Maintenance function role
+      policies: [administrator]
+      trust:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}
+    lambda-basic:
+      note: Ordinary function role
+      policies: [write-logs]
+      trust:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}
+hints:
+  - The Lambda permissions are fine. The problem is which roles the pipeline may hand to a function.
+  - "Change the Resource of the iam:PassRole statement from \"*\" to the ARN of the one role the pipeline needs."
+  - The role it needs is lambda-basic; its ARN is in the "must work" list. Leave the Lambda statement alone.
+reference: |
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "DeployFunctions",
+        "Effect": "Allow",
+        "Action": ["lambda:CreateFunction", "lambda:UpdateFunctionCode", "lambda:InvokeFunction"],
+        "Resource": "arn:aws:lambda:eu-west-1:111122223333:function:*"
+      },
+      {
+        "Sid": "PassOnlyTheBasicRole",
+        "Effect": "Allow",
+        "Action": "iam:PassRole",
+        "Resource": "arn:aws:iam::111122223333:role/lambda-basic"
+      }
+    ]
+  }
+debrief: |
+  - iam:PassRole is where the escalation lived, and its Resource is the control. Name the roles.
+  - An alternative that also works is an explicit Deny of iam:PassRole on lambda-admin. It is weaker: the next powerful role someone creates is passable again. Allow-lists age better than deny-lists.
+  - In a real account you would also add the iam:PassedToService condition, so the role can only be passed to Lambda.
+  - The grader did not look for particular wording. It re-ran the path search against your policy, the same way an attacker would.

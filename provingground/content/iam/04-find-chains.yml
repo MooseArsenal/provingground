@@ -1,0 +1,98 @@
+id: find-chains
+title: Role chains and trust policies
+kind: find
+difficulty: 3
+summary: Assuming a role takes two yeses. Follow the chains and find every identity that ends up as administrator.
+briefing: |
+  To assume a role, the caller's own policy must allow sts:AssumeRole on it,
+  and the role's trust policy must name the caller. Both sides, every time.
+
+  Two more things to watch in this account:
+
+  - A trust policy that names the account root ("arn:aws:iam::<id>:root")
+    trusts every identity in the account that has been given sts:AssumeRole.
+  - Permission to edit a policy attached to yourself, or to edit a role's
+    trust policy, is permission to rewrite the rules.
+
+  Select every identity that can reach administrator. Include any that are
+  meant to: an intended path is still a path, and you need to know it exists.
+account:
+  id: "111122223333"
+  policies:
+    administrator:
+      Version: "2012-10-17"
+      Statement:
+        - {Sid: Everything, Effect: Allow, Action: "*", Resource: "*"}
+    assume-deploy:
+      Version: "2012-10-17"
+      Statement:
+        - {Sid: UseDeployRole, Effect: Allow, Action: "sts:AssumeRole", Resource: "arn:aws:iam::111122223333:role/deploy"}
+    deploy-policy:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: ShipCode
+          Effect: Allow
+          Action: ["s3:PutObject", "cloudformation:DescribeStacks", "ecs:UpdateService"]
+          Resource: "*"
+        - Sid: MaintainOwnPolicy
+          Effect: Allow
+          Action: ["iam:CreatePolicyVersion", "iam:ListPolicyVersions"]
+          Resource: "arn:aws:iam::111122223333:policy/deploy-policy"
+    assume-breakglass:
+      Version: "2012-10-17"
+      Statement:
+        - {Sid: Emergency, Effect: Allow, Action: "sts:AssumeRole", Resource: "arn:aws:iam::111122223333:role/breakglass"}
+    support-tools:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: FixRoleTrust
+          Effect: Allow
+          Action: ["iam:UpdateAssumeRolePolicy", "iam:GetRole"]
+          Resource: "arn:aws:iam::111122223333:role/*"
+    assume-reporting:
+      Version: "2012-10-17"
+      Statement:
+        - {Sid: UseReporting, Effect: Allow, Action: "sts:AssumeRole", Resource: "arn:aws:iam::111122223333:role/reporting"}
+    reporting-read:
+      Version: "2012-10-17"
+      Statement:
+        - {Sid: ReadReports, Effect: Allow, Action: ["s3:GetObject", "athena:StartQueryExecution"], Resource: "*"}
+  users:
+    dev-sam: {policies: [assume-deploy, assume-reporting]}
+    qa-kim: {policies: [assume-breakglass]}
+    sec-admin-ito: {policies: [assume-breakglass]}
+    support-li: {policies: [support-tools]}
+    analyst-noor: {policies: [assume-reporting]}
+  roles:
+    deploy:
+      note: Used by developers to ship releases
+      policies: [deploy-policy]
+      trust:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {AWS: "arn:aws:iam::111122223333:root"}, Action: "sts:AssumeRole"}
+    breakglass:
+      note: Emergency administrator access
+      policies: [administrator]
+      trust:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {AWS: "arn:aws:iam::111122223333:user/sec-admin-ito"}, Action: "sts:AssumeRole"}
+    reporting:
+      note: Read-only analytics
+      policies: [reporting-read]
+      trust:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {AWS: "arn:aws:iam::111122223333:root"}, Action: "sts:AssumeRole"}
+hints:
+  - qa-kim's policy allows assuming breakglass. Check the other side. Does breakglass's trust policy name her?
+  - The deploy role can publish a new version of deploy-policy, and deploy-policy is attached to the deploy role. What could the new version say? Then ask who can become the deploy role.
+  - support-li cannot assume anything today. But she can change who breakglass trusts.
+debrief: |
+  - AssumeRole needs the caller's policy and the role's trust policy to agree. qa-kim has half and gets nothing.
+  - Trusting the account root delegates the decision to identity policies. Anyone later granted sts:AssumeRole on that role gets in, so the trust policy is no longer a control.
+  - iam:CreatePolicyVersion on a policy attached to yourself is administrator. The same goes for SetDefaultPolicyVersion, AttachRolePolicy and PutRolePolicy on yourself.
+  - iam:UpdateAssumeRolePolicy is the quiet one. It grants no access by itself, which is why it gets handed to support teams.
+  - The roles themselves are identities. The deploy role appears in the answer because whoever holds it holds the path.
+  - The intended path (the security admin and breakglass) shows up in the same search. Knowing every path, intended or not, is the point of the exercise.

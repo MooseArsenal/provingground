@@ -1,0 +1,96 @@
+id: find-passrole
+title: Who can become administrator?
+kind: find
+difficulty: 2
+summary: Nobody here has an administrator policy attached. Find the identities that can get there anyway.
+briefing: |
+  This account has one powerful role, lambda-admin, meant for a maintenance
+  function. No user has administrator rights on paper.
+
+  Select every identity that can reach administrator access, in one step or
+  several. Think about what each permission lets its holder become:
+
+  - iam:PassRole lets you hand a role to a service. It is only useful together
+    with a permission to start something in that service.
+  - iam:CreateAccessKey on another user lets you sign in as that user.
+  - A role can only be passed to a service its trust policy names.
+account:
+  id: "111122223333"
+  policies:
+    administrator:
+      Version: "2012-10-17"
+      Statement:
+        - {Sid: Everything, Effect: Allow, Action: "*", Resource: "*"}
+    ci-deploy:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: DeployFunctions
+          Effect: Allow
+          Action: ["lambda:CreateFunction", "lambda:UpdateFunctionCode", "lambda:InvokeFunction"]
+          Resource: "*"
+        - Sid: PassAnyRole
+          Effect: Allow
+          Action: "iam:PassRole"
+          Resource: "*"
+    helpdesk:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: ResetCredentials
+          Effect: Allow
+          Action: ["iam:CreateAccessKey", "iam:ListAccessKeys", "iam:DeleteAccessKey"]
+          Resource: "arn:aws:iam::111122223333:user/*"
+    intern:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: PassTheAdminRole
+          Effect: Allow
+          Action: "iam:PassRole"
+          Resource: "arn:aws:iam::111122223333:role/lambda-admin"
+        - Sid: LookAtFunctions
+          Effect: Allow
+          Action: ["lambda:ListFunctions", "lambda:GetFunction"]
+          Resource: "*"
+    read-only:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: Look
+          Effect: Allow
+          Action: ["s3:Get*", "s3:List*", "ec2:Describe*", "iam:Get*", "iam:List*"]
+          Resource: "*"
+    app-data:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: AppBucket
+          Effect: Allow
+          Action: ["s3:GetObject", "s3:PutObject"]
+          Resource: "arn:aws:s3:::app-data/*"
+  users:
+    ci-deployer: {policies: [ci-deploy]}
+    helpdesk-omar: {policies: [helpdesk]}
+    intern-zoe: {policies: [intern]}
+    analyst-bea: {policies: [read-only]}
+  roles:
+    lambda-admin:
+      note: Maintenance function role
+      policies: [administrator]
+      trust:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}
+    app-server:
+      note: Web tier instances
+      policies: [app-data]
+      trust:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: "sts:AssumeRole"}
+hints:
+  - Start from the prize. Only lambda-admin is powerful, and only the Lambda service may assume it. Who can make Lambda run their code with that role?
+  - That takes both iam:PassRole on the role and lambda:CreateFunction. One identity has both. One has only half.
+  - Now look for anyone who can become that identity. Minting an access key for another user is signing in as them.
+debrief: |
+  - iam:PassRole plus a "start compute" permission is the classic escalation. The code you launch runs as the role, so you can do anything the role can.
+  - PassRole on "*" means "any role, including ones created later". Restrict it to the specific roles a pipeline needs.
+  - Half a path is not a path. The intern can pass the role but cannot create a function, so the intern goes nowhere. This is why tools check combinations, not single permissions.
+  - Escalation chains through people. Help desk rights over every user's access keys are administrator rights whenever any user can reach administrator.
+  - Read-only is not harmless (it shows an attacker this whole map) but it does not escalate by itself.

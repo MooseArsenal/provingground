@@ -1,0 +1,121 @@
+id: rbac-reading
+title: Read the bindings, not the role names
+kind: rbac
+difficulty: 2
+summary: The same questions, asked of Kubernetes RBAC. Decide what each subject can really do.
+briefing: |
+  Kubernetes RBAC has no Deny. A request is allowed when some binding that
+  applies in that scope points at a role with a matching rule.
+
+  Four things decide these questions:
+
+  - a RoleBinding grants inside its own namespace only, even when it points at
+    a ClusterRole;
+  - a rule with resourceNames covers those named objects, so it cannot allow
+    listing the whole collection;
+  - subresources are separate resources: "pods" does not include "pods/exec";
+  - groups such as system:authenticated include everyone who has signed in.
+
+  "Cluster-wide" below means the request is not limited to one namespace.
+manifest: |
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata:
+    name: pod-operator
+  rules:
+    - apiGroups: [""]
+      resources: ["pods"]
+      verbs: ["get", "list", "create", "delete"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: bot-pods
+    namespace: team-a
+  subjects:
+    - kind: ServiceAccount
+      name: release-bot
+      namespace: team-a
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: pod-operator
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata:
+    name: tls-reader
+    namespace: team-a
+  rules:
+    - apiGroups: [""]
+      resources: ["secrets"]
+      resourceNames: ["app-tls"]
+      verbs: ["get"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: ingress-tls
+    namespace: team-a
+  subjects:
+    - kind: ServiceAccount
+      name: ingress
+      namespace: team-a
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: Role
+    name: tls-reader
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata:
+    name: node-viewer
+  rules:
+    - apiGroups: [""]
+      resources: ["nodes"]
+      verbs: ["get", "list"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata:
+    name: everyone-sees-nodes
+  subjects:
+    - kind: Group
+      name: system:authenticated
+      apiGroup: rbac.authorization.k8s.io
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: node-viewer
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata:
+    name: team-b-edit
+  subjects:
+    - kind: Group
+      name: system:serviceaccounts:team-b
+      apiGroup: rbac.authorization.k8s.io
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: edit
+questions:
+  - {id: q1, subject: "system:serviceaccount:team-a:release-bot", verb: delete, resource: pods, namespace: team-a}
+  - {id: q2, subject: "system:serviceaccount:team-a:release-bot", verb: list, resource: pods, namespace: team-b}
+  - {id: q3, subject: "system:serviceaccount:team-a:release-bot", verb: create, resource: pods/exec, namespace: team-a}
+  - {id: q4, subject: "system:serviceaccount:team-a:ingress", verb: get, resource: secrets, namespace: team-a, name: app-tls}
+  - {id: q5, subject: "system:serviceaccount:team-a:ingress", verb: list, resource: secrets, namespace: team-a}
+  - {id: q6, subject: "oidc:lena@example.org", verb: list, resource: nodes, namespace: null}
+  - {id: q7, subject: "system:serviceaccount:team-b:default", verb: get, resource: secrets, namespace: team-a}
+  - {id: q8, subject: "system:anonymous", verb: get, resource: nodes, namespace: null}
+hints:
+  - For each question, find the bindings whose subjects include the asker. Ignore the rest.
+  - bot-pods is a RoleBinding in team-a. Whatever the ClusterRole says, it reaches no further than team-a.
+  - "team-b-edit is a ClusterRoleBinding to the built-in edit role for every service account in team-b, including the one named default that every pod gets. edit can read Secrets."
+debrief: |
+  - Scope comes from the binding. A ClusterRole bound with a RoleBinding is a namespaced grant; this is the normal, safe way to reuse a role.
+  - resourceNames narrows get, update and delete to named objects. It can never grant list, because a list is not about one name.
+  - Subresources (pods/exec, pods/log, pods/portforward) need their own rules. Being able to create pods is still powerful: a new pod can mount Secrets and service account tokens.
+  - system:authenticated is everyone with any valid credential, including every service account. Bind to it only what you would publish.
+  - A group binding for system:serviceaccounts:<namespace> covers the default service account. Every pod in team-b that did not ask for an identity can read Secrets across the cluster.

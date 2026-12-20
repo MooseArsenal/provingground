@@ -1,0 +1,308 @@
+id: rbac-wildcard
+title: The over-trusted service account
+difficulty: 1
+summary: A storefront pod only needs to read its own settings, but its service account was bound to a role that allows everything, everywhere.
+attack:
+  - {id: T1552.007, name: "Unsecured Credentials: Container API"}
+  - {id: T1078.004, name: "Valid Accounts: Cloud Accounts"}
+briefing: |
+  The shop team deployed "storefront" in a hurry. It kept failing with
+  "forbidden" errors while reading its ConfigMap, so someone bound its service
+  account to a role with wildcards "until we have time to tidy it up".
+
+  Every pod gets its service account's token mounted at
+  /var/run/secrets/kubernetes.io/serviceaccount/token. Anyone who can run a
+  command in the pod (a web shell, a vulnerable dependency, a curious
+  developer) holds that token, and the token is worth exactly what RBAC says
+  the service account may do.
+
+  Read the manifest, work out what the token is worth, then catch its abuse in
+  the audit log and cut the permissions back to what the app needs.
+manifest: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: shop
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: storefront
+    namespace: shop
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata:
+    name: storefront-access
+  rules:
+    - apiGroups: ["*"]
+      resources: ["*"]
+      verbs: ["*"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata:
+    name: storefront-access
+  subjects:
+    - kind: ServiceAccount
+      name: storefront
+      namespace: shop
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: storefront-access
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: storefront-settings
+    namespace: shop
+  data:
+    currency: EUR
+    banner: "Free shipping this week"
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: storefront
+    namespace: shop
+  spec:
+    replicas: 2
+    selector:
+      matchLabels: {app: storefront}
+    template:
+      metadata:
+        labels: {app: storefront}
+      spec:
+        serviceAccountName: storefront
+        containers:
+          - name: web
+            image: registry.example.net/shop/storefront:2.8.1
+            ports:
+              - containerPort: 8080
+recon:
+  intro: You have a shell in a storefront pod. Before touching anything, read the manifest as the attacker would.
+  questions:
+    - id: scope
+      prompt: The binding that gives storefront its permissions is a ClusterRoleBinding. What does that mean for where the permissions apply?
+      options:
+        - Only in the shop namespace, because the service account lives there
+        - In every namespace and for cluster-wide resources such as nodes
+        - Only in namespaces labelled for the shop team
+        - Nowhere until a RoleBinding is added as well
+      answer: 1
+      explain: A ClusterRoleBinding grants the role across the whole cluster. The namespace of the service account only says where the account lives, not where it has power. A RoleBinding to the same ClusterRole would have limited it to one namespace.
+    - id: prize
+      prompt: With this token, which request gives an attacker the most for the least effort?
+      options:
+        - "kubectl get configmap storefront-settings -n shop"
+        - "kubectl get pods -n shop"
+        - "kubectl get secrets --all-namespaces -o yaml"
+        - "kubectl describe deployment storefront -n shop"
+      answer: 2
+      explain: Secrets across all namespaces include other applications' database passwords, registry credentials and other service accounts' tokens. One request, and the attacker has credentials for everything else in the cluster.
+    - id: need
+      prompt: What does the storefront application itself need from the Kubernetes API?
+      options:
+        - Nothing at all
+        - To read ConfigMaps in its own namespace
+        - To read Secrets in its own namespace
+        - To list pods across the cluster
+      answer: 1
+      explain: The briefing says it reads its ConfigMap. That is the whole requirement, and it is what the fixed role should grant.
+detect:
+  log_source: Kubernetes audit log
+  intro: |
+    These are API server audit events from the hour around the incident. Write
+    a rule that fires on the storefront token being used for things the
+    storefront never does, without firing on the cluster's ordinary traffic.
+  starter: |
+    title: Storefront service account outside its lane
+    logsource:
+      product: kubernetes
+      service: audit
+    detection:
+      selection:
+        user.username: system:serviceaccount:shop:storefront
+      condition: selection
+  hints:
+    - The starter rule fires on everything the storefront does, including reading its own ConfigMap. What separates the attack events from that one?
+    - "Look at objectRef.resource. The app only ever touches configmaps. Add a second selection for that and exclude it: condition: selection and not expected"
+    - Do not key on the resource alone. The controller manager and a human admin read secrets too, and they are in the sample as normal activity.
+  reference: |
+    title: Storefront service account outside its lane
+    logsource:
+      product: kubernetes
+      service: audit
+    detection:
+      selection:
+        user.username: system:serviceaccount:shop:storefront
+      expected:
+        objectRef.resource: configmaps
+        objectRef.namespace: shop
+        verb:
+          - get
+          - list
+          - watch
+      condition: selection and not expected
+  samples:
+    - id: e1
+      label: benign
+      note: The app reading its settings, as designed
+      event:
+        verb: get
+        user: {username: "system:serviceaccount:shop:storefront", groups: ["system:serviceaccounts", "system:serviceaccounts:shop"]}
+        userAgent: storefront/2.8.1
+        sourceIPs: ["10.244.1.17"]
+        objectRef: {resource: configmaps, namespace: shop, name: storefront-settings}
+        responseStatus: {code: 200}
+    - id: e2
+      label: attack
+      note: The same token listing every Secret in the cluster
+      event:
+        verb: list
+        user: {username: "system:serviceaccount:shop:storefront", groups: ["system:serviceaccounts", "system:serviceaccounts:shop"]}
+        userAgent: kubectl/v1.30.2
+        sourceIPs: ["10.244.1.17"]
+        objectRef: {resource: secrets}
+        requestURI: /api/v1/secrets?limit=500
+        responseStatus: {code: 200}
+    - id: e3
+      label: attack
+      note: Reading one high-value Secret in another namespace
+      event:
+        verb: get
+        user: {username: "system:serviceaccount:shop:storefront", groups: ["system:serviceaccounts", "system:serviceaccounts:shop"]}
+        userAgent: kubectl/v1.30.2
+        sourceIPs: ["10.244.1.17"]
+        objectRef: {resource: secrets, namespace: billing, name: invoice-db}
+        responseStatus: {code: 200}
+    - id: e4
+      label: benign
+      note: The controller manager doing its job
+      event:
+        verb: list
+        user: {username: "system:kube-controller-manager", groups: ["system:authenticated"]}
+        userAgent: kube-controller-manager/v1.30.2
+        sourceIPs: ["172.18.0.2"]
+        objectRef: {resource: secrets}
+        responseStatus: {code: 200}
+    - id: e5
+      label: benign
+      note: A platform admin checking a Secret during a change window
+      event:
+        verb: get
+        user: {username: "oidc:priya@example.org", groups: ["platform-admins", "system:authenticated"]}
+        userAgent: kubectl/v1.30.2
+        sourceIPs: ["203.0.113.40"]
+        objectRef: {resource: secrets, namespace: billing, name: invoice-db}
+        responseStatus: {code: 200}
+    - id: e6
+      label: attack
+      note: Starting a new pod, to keep access after the storefront is patched
+      event:
+        verb: create
+        user: {username: "system:serviceaccount:shop:storefront", groups: ["system:serviceaccounts", "system:serviceaccounts:shop"]}
+        userAgent: kubectl/v1.30.2
+        sourceIPs: ["10.244.1.17"]
+        objectRef: {resource: pods, namespace: kube-system}
+        responseStatus: {code: 201}
+    - id: e7
+      label: benign
+      note: The app watching its settings for changes
+      event:
+        verb: watch
+        user: {username: "system:serviceaccount:shop:storefront", groups: ["system:serviceaccounts", "system:serviceaccounts:shop"]}
+        userAgent: storefront/2.8.1
+        sourceIPs: ["10.244.2.9"]
+        objectRef: {resource: configmaps, namespace: shop}
+        responseStatus: {code: 200}
+fix:
+  intro: |
+    Edit the manifest so the storefront keeps working and its token is worth
+    nothing more than the app needs. Every check below must pass.
+  hints:
+    - The app needs one thing. Write a rule that names the API group (the core group is ""), the resource and the read verbs, and nothing else.
+    - A Role plus a RoleBinding in the shop namespace keeps the grant inside that namespace. A ClusterRoleBinding does not, whatever the role says.
+    - Remove the ClusterRole and ClusterRoleBinding entirely; leaving them in place leaves the hole in place.
+  checks:
+    - {id: keep-app, kind: exists, title: The storefront still runs, target: {kind: Deployment, name: storefront, namespace: shop}}
+    - {id: keep-config, kind: rbac_allows, title: The app can still read its ConfigMaps, subject: "system:serviceaccount:shop:storefront", verb: get, resource: configmaps, namespace: shop}
+    - {id: no-secrets-cluster, kind: rbac_denies, title: Cannot list Secrets across the cluster, subject: "system:serviceaccount:shop:storefront", verb: list, resource: secrets, namespace: null}
+    - {id: no-secrets-ns, kind: rbac_denies, title: Cannot read Secrets in its own namespace, subject: "system:serviceaccount:shop:storefront", verb: get, resource: secrets, namespace: shop}
+    - {id: no-pods, kind: rbac_denies, title: Cannot create pods, subject: "system:serviceaccount:shop:storefront", verb: create, resource: pods, namespace: shop}
+    - {id: no-rbac, kind: rbac_denies, title: Cannot change RBAC, subject: "system:serviceaccount:shop:storefront", verb: create, resource: rolebindings, group: rbac.authorization.k8s.io, namespace: shop}
+  reference: |
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: shop
+    ---
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: storefront
+      namespace: shop
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: Role
+    metadata:
+      name: storefront-config-reader
+      namespace: shop
+    rules:
+      - apiGroups: [""]
+        resources: ["configmaps"]
+        verbs: ["get", "list", "watch"]
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    metadata:
+      name: storefront-config-reader
+      namespace: shop
+    subjects:
+      - kind: ServiceAccount
+        name: storefront
+        namespace: shop
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: Role
+      name: storefront-config-reader
+    ---
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: storefront-settings
+      namespace: shop
+    data:
+      currency: EUR
+      banner: "Free shipping this week"
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: storefront
+      namespace: shop
+    spec:
+      replicas: 2
+      selector:
+        matchLabels: {app: storefront}
+      template:
+        metadata:
+          labels: {app: storefront}
+        spec:
+          serviceAccountName: storefront
+          containers:
+            - name: web
+              image: registry.example.net/shop/storefront:2.8.1
+              ports:
+                - containerPort: 8080
+debrief: |
+  What went wrong: a permission problem was "fixed" by granting everything. The
+  blast radius of one compromised pod became the whole cluster.
+
+  What to carry forward:
+  - A service account token is a credential. Ask what it is worth before asking how hard the pod is to break into.
+  - Prefer Role and RoleBinding. Reach for the Cluster variants only for genuinely cluster-wide needs.
+  - Name the group, resource and verbs. A wildcard in any of the three is a finding.
+  - "kubectl auth can-i --list --as=system:serviceaccount:shop:storefront" shows what a token is worth in a real cluster.
+  - Detection keyed on "this identity doing something it never does" survives better than detection keyed on a specific tool.

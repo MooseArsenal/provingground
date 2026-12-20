@@ -1,0 +1,49 @@
+id: deny-wins
+title: Deny always wins
+kind: decide
+difficulty: 1
+summary: One user, two policies that disagree. Decide each request the way AWS would.
+briefing: |
+  Ana is a developer. She has a broad S3 policy and a second policy that
+  protects the audit log bucket. For each request below, decide whether it is
+  allowed.
+
+  The order of evaluation is the lesson: an explicit Deny beats any Allow, and
+  anything that no statement allows is denied without anyone saying so.
+account:
+  id: "111122223333"
+  policies:
+    s3-full:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: AllS3
+          Effect: Allow
+          Action: "s3:*"
+          Resource: "*"
+    protect-audit:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: HandsOffAuditLogs
+          Effect: Deny
+          Action: "s3:*"
+          Resource:
+            - "arn:aws:s3:::audit-logs"
+            - "arn:aws:s3:::audit-logs/*"
+  users:
+    ana:
+      policies: [s3-full, protect-audit]
+questions:
+  - {id: q1, principal: user/ana, action: "s3:GetObject", resource: "arn:aws:s3:::app-data/config.json"}
+  - {id: q2, principal: user/ana, action: "s3:DeleteObject", resource: "arn:aws:s3:::audit-logs/2026/12/01.json.gz"}
+  - {id: q3, principal: user/ana, action: "ec2:DescribeInstances", resource: "*"}
+  - {id: q4, principal: user/ana, action: "s3:GetObject", resource: "arn:aws:s3:::audit-logs-archive/2025.tar"}
+  - {id: q5, principal: user/ana, action: "s3:ListBucket", resource: "arn:aws:s3:::audit-logs"}
+hints:
+  - Take each request and look for a Deny that matches first. If one does, stop.
+  - "The Deny names two resources exactly: the bucket and everything under it. Compare the bucket names character by character."
+  - If nothing denies it, something must allow it. s3:* does not cover other services.
+debrief: |
+  - Explicit Deny wins over every Allow, whichever policy it is in and however specific the Allow is.
+  - No matching Allow means denied. This implicit deny is why new users can do nothing.
+  - Resource matching is on the full ARN. "audit-logs-archive" is a different bucket from "audit-logs", so the Deny does not cover it. Guard rails written as name patterns have gaps exactly like this.
+  - A bucket and its objects are different resources. Policies that should cover both need both ARNs.

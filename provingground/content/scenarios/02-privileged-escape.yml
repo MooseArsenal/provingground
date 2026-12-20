@@ -1,0 +1,265 @@
+id: privileged-escape
+title: Out of the container, onto the node
+difficulty: 2
+summary: A log shipper runs privileged with the node's whole filesystem mounted. Whoever gets into the pod owns the node.
+attack:
+  - {id: T1611, name: Escape to Host}
+  - {id: T1610, name: Deploy Container}
+briefing: |
+  The ops team runs "log-shipper" on every node as a DaemonSet. To read the
+  node's log files it was given the easy settings: privileged mode, the host's
+  process namespace, and the node's root filesystem mounted at /host.
+
+  A container is a process with restrictions. Those three settings remove the
+  restrictions. From inside this pod, "chroot /host" is a root shell on the
+  node, with the kubelet's credentials and every other pod's files and secrets
+  within reach.
+
+  The CI system's service account can exec into pods in the ops namespace, and
+  that account's token leaked in a build log last week.
+manifest: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: ops
+  ---
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata:
+    name: log-shipper
+    namespace: ops
+  spec:
+    selector:
+      matchLabels: {app: log-shipper}
+    template:
+      metadata:
+        labels: {app: log-shipper}
+      spec:
+        hostPID: true
+        containers:
+          - name: shipper
+            image: registry.example.net/ops/log-shipper:4.2.0
+            securityContext:
+              privileged: true
+            volumeMounts:
+              - name: host-root
+                mountPath: /host
+        volumes:
+          - name: host-root
+            hostPath:
+              path: /
+recon:
+  intro: You hold the leaked CI token, which can exec into pods in the ops namespace.
+  questions:
+    - id: why
+      prompt: Which combination in this manifest turns "a shell in the pod" into "root on the node"?
+      options:
+        - The image tag and the namespace
+        - "privileged: true together with the node's / mounted at /host"
+        - Running as a DaemonSet instead of a Deployment
+        - The missing resource limits
+      answer: 1
+      explain: Privileged mode gives the container every capability and access to the node's devices; the hostPath mount hands it the node's files. Either alone is serious. Together, chroot /host is a root shell on the node.
+    - id: pid
+      prompt: "What does hostPID: true add for the attacker?"
+      options:
+        - Nothing; it only affects logging
+        - It lets the pod see and signal every process on the node, and enter their namespaces
+        - It gives the pod a public IP address
+        - It disables the audit log
+      answer: 1
+      explain: With the host's process namespace, the pod can inspect other containers' processes, read their environment through /proc, and with privileges use nsenter to step into the node's own namespaces.
+    - id: need
+      prompt: What does a log shipper actually need from the node?
+      options:
+        - Root on the node
+        - Read-only access to the node's log directory
+        - The host network
+        - Write access to /etc
+      answer: 1
+      explain: It reads log files. A read-only mount of /var/log is the whole requirement.
+detect:
+  log_source: Kubernetes audit log
+  intro: |
+    Two things happened: the leaked CI token was used to exec into a
+    log-shipper pod, and then to start a new privileged pod of the attacker's
+    own. Write one rule that fires on both and stays quiet for the rest.
+  starter: |
+    title: Privileged access in the ops namespace
+    logsource:
+      product: kubernetes
+      service: audit
+    detection:
+      selection:
+        objectRef.resource: pods
+      condition: selection
+  hints:
+    - "An exec is recorded as verb create on resource pods with objectRef.subresource: exec. Scope it to the ops namespace: nobody execs into node agents in normal operation."
+    - "A new pod's spec is in requestObject. The field requestObject.spec.containers.securityContext.privileged is true for the attacker's pod. Lists in the path are searched for you."
+    - Privileged system pods in kube-system are created by controllers, not by a CI account. Either scope the second selection to the ops namespace or exclude kube-system. Then join the two with "1 of sel_*".
+  reference: |
+    title: Privileged access in the ops namespace
+    logsource:
+      product: kubernetes
+      service: audit
+    detection:
+      sel_exec:
+        verb: create
+        objectRef.resource: pods
+        objectRef.subresource: exec
+        objectRef.namespace: ops
+      sel_privileged_pod:
+        verb: create
+        objectRef.resource: pods
+        objectRef.namespace: ops
+        requestObject.spec.containers.securityContext.privileged: true
+      condition: 1 of sel_*
+  samples:
+    - id: e1
+      label: attack
+      note: The leaked CI token opening a shell in a log-shipper pod
+      event:
+        verb: create
+        user: {username: "system:serviceaccount:ops:ci-runner"}
+        userAgent: kubectl/v1.30.2
+        sourceIPs: ["198.51.100.23"]
+        objectRef: {resource: pods, subresource: exec, namespace: ops, name: log-shipper-7xk2p}
+        requestURI: "/api/v1/namespaces/ops/pods/log-shipper-7xk2p/exec?command=sh&stdin=true&tty=true"
+        responseStatus: {code: 101}
+    - id: e2
+      label: benign
+      note: An engineer tailing logs
+      event:
+        verb: get
+        user: {username: "oidc:tomas@example.org"}
+        userAgent: kubectl/v1.30.2
+        sourceIPs: ["203.0.113.40"]
+        objectRef: {resource: pods, subresource: log, namespace: ops, name: log-shipper-7xk2p}
+        responseStatus: {code: 200}
+    - id: e3
+      label: benign
+      note: A developer debugging their own pod in the dev namespace
+      event:
+        verb: create
+        user: {username: "oidc:lena@example.org"}
+        userAgent: kubectl/v1.30.2
+        sourceIPs: ["203.0.113.57"]
+        objectRef: {resource: pods, subresource: exec, namespace: dev, name: cart-api-5d9f7c-abcde}
+        responseStatus: {code: 101}
+    - id: e4
+      label: attack
+      note: The same token starting its own privileged pod with the node's root mounted
+      event:
+        verb: create
+        user: {username: "system:serviceaccount:ops:ci-runner"}
+        userAgent: kubectl/v1.30.2
+        sourceIPs: ["198.51.100.23"]
+        objectRef: {resource: pods, namespace: ops}
+        requestObject:
+          metadata: {name: node-debug}
+          spec:
+            hostPID: true
+            containers:
+              - name: debug
+                image: docker.io/library/alpine:3.20
+                securityContext: {privileged: true}
+            volumes:
+              - name: root
+                hostPath: {path: /}
+        responseStatus: {code: 201}
+    - id: e5
+      label: benign
+      note: The DaemonSet controller starting kube-proxy, which is privileged by design
+      event:
+        verb: create
+        user: {username: "system:serviceaccount:kube-system:daemon-set-controller"}
+        userAgent: kube-controller-manager/v1.30.2
+        sourceIPs: ["172.18.0.2"]
+        objectRef: {resource: pods, namespace: kube-system}
+        requestObject:
+          metadata: {generateName: kube-proxy-}
+          spec:
+            hostNetwork: true
+            containers:
+              - name: kube-proxy
+                image: registry.k8s.io/kube-proxy:v1.30.2
+                securityContext: {privileged: true}
+        responseStatus: {code: 201}
+    - id: e6
+      label: benign
+      note: CI deploying an ordinary pod in ops
+      event:
+        verb: create
+        user: {username: "system:serviceaccount:ops:ci-runner"}
+        userAgent: helm/v3.15.2
+        sourceIPs: ["10.244.3.5"]
+        objectRef: {resource: pods, namespace: ops}
+        requestObject:
+          metadata: {name: metrics-rollup-28731}
+          spec:
+            containers:
+              - name: rollup
+                image: registry.example.net/ops/rollup:1.9.0
+                securityContext: {allowPrivilegeEscalation: false}
+        responseStatus: {code: 201}
+fix:
+  intro: |
+    Give the log shipper what it needs and nothing else: it reads files under
+    /var/log on the node. It must keep running on every node.
+  hints:
+    - Remove privileged and hostPID. Neither is needed to read files.
+    - "Replace the / mount with a hostPath of /var/log, and set readOnly: true on the volumeMount."
+    - "Then harden the container: allowPrivilegeEscalation: false and capabilities.drop: [ALL] in the container's securityContext."
+  checks:
+    - {id: keep, kind: exists, title: The log shipper still runs on every node, target: {kind: DaemonSet, name: log-shipper, namespace: ops}}
+    - {id: unprivileged, kind: pod, rule: not_privileged, title: Not privileged, target: {kind: DaemonSet, name: log-shipper}}
+    - {id: no-host-ns, kind: pod, rule: no_host_namespaces, title: Does not share the node's process or network namespace, target: {kind: DaemonSet, name: log-shipper}}
+    - {id: host-path, kind: pod, rule: host_path_limited, allow: [/var/log], title: "Mounts only /var/log from the node, read-only", target: {kind: DaemonSet, name: log-shipper}}
+    - {id: no-escalation, kind: pod, rule: no_privilege_escalation, title: Cannot gain privileges, target: {kind: DaemonSet, name: log-shipper}}
+    - {id: drop-caps, kind: pod, rule: drop_all_capabilities, title: Drops all capabilities, target: {kind: DaemonSet, name: log-shipper}}
+  reference: |
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: ops
+      labels:
+        pod-security.kubernetes.io/enforce: baseline
+    ---
+    apiVersion: apps/v1
+    kind: DaemonSet
+    metadata:
+      name: log-shipper
+      namespace: ops
+    spec:
+      selector:
+        matchLabels: {app: log-shipper}
+      template:
+        metadata:
+          labels: {app: log-shipper}
+        spec:
+          containers:
+            - name: shipper
+              image: registry.example.net/ops/log-shipper:4.2.0
+              securityContext:
+                privileged: false
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: node-logs
+                  mountPath: /var/log
+                  readOnly: true
+          volumes:
+            - name: node-logs
+              hostPath:
+                path: /var/log
+debrief: |
+  What went wrong: the workload was given the node to solve a file-reading
+  problem. The container boundary only exists while these settings are off.
+
+  What to carry forward:
+  - privileged, hostPID, hostNetwork, hostIPC and broad hostPath mounts each erase part of the boundary between pod and node. Treat any of them as a finding that needs a written reason.
+  - Pod Security Admission can refuse these at the door. Labelling a namespace "pod-security.kubernetes.io/enforce: baseline" would have rejected both the original DaemonSet and the attacker's debug pod.
+  - Who can exec into a pod, or create pods in its namespace, effectively has that pod's privileges. Review those RBAC verbs with the same care as the pod itself.
+  - The audit log records pod specs on create. A rule on the request body catches dangerous pods whatever tool made them.

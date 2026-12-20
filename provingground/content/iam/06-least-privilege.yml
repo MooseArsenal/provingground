@@ -1,0 +1,90 @@
+id: least-privilege
+title: Write the smallest policy that does the job
+kind: least
+difficulty: 2
+summary: A reporting job got s3:* on everything. Replace it with exactly what the job needs.
+briefing: |
+  The nightly report job does three things:
+
+  1. lists the objects in the bucket sales-raw;
+  2. reads objects from sales-raw;
+  3. writes finished reports into the bucket sales-reports.
+
+  Its current policy is s3:* on every bucket. Rewrite it so those three things
+  work and nothing else does. The grader tries a set of requests the job
+  should never make; it tells you how many still succeed, not which.
+
+  Remember that a bucket and the objects in it are different resources:
+  ListBucket applies to the bucket ARN, GetObject and PutObject to object ARNs.
+editable: report-writer
+max_wildcards: 0
+starter: |
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "TooMuch",
+        "Effect": "Allow",
+        "Action": "s3:*",
+        "Resource": "*"
+      }
+    ]
+  }
+must_allow:
+  - {principal: user/report-job, action: "s3:ListBucket", resource: "arn:aws:s3:::sales-raw"}
+  - {principal: user/report-job, action: "s3:GetObject", resource: "arn:aws:s3:::sales-raw/2026/q4/orders.csv"}
+  - {principal: user/report-job, action: "s3:PutObject", resource: "arn:aws:s3:::sales-reports/2026-q4.pdf"}
+must_deny:
+  - {principal: user/report-job, action: "s3:DeleteObject", resource: "arn:aws:s3:::sales-raw/2026/q4/orders.csv"}
+  - {principal: user/report-job, action: "s3:PutObject", resource: "arn:aws:s3:::sales-raw/2026/q4/orders.csv"}
+  - {principal: user/report-job, action: "s3:GetObject", resource: "arn:aws:s3:::hr-payroll/december.csv"}
+  - {principal: user/report-job, action: "s3:ListBucket", resource: "arn:aws:s3:::hr-payroll"}
+  - {principal: user/report-job, action: "s3:DeleteObject", resource: "arn:aws:s3:::sales-reports/2026-q3.pdf"}
+  - {principal: user/report-job, action: "s3:DeleteBucket", resource: "arn:aws:s3:::sales-reports"}
+  - {principal: user/report-job, action: "s3:PutBucketPolicy", resource: "arn:aws:s3:::sales-reports"}
+  - {principal: user/report-job, action: "s3:PutObjectAcl", resource: "arn:aws:s3:::sales-reports/2026-q4.pdf"}
+  - {principal: user/report-job, action: "s3:GetObject", resource: "arn:aws:s3:::sales-raw-backup/2026/q4/orders.csv"}
+  - {principal: user/report-job, action: "iam:CreateAccessKey", resource: "arn:aws:iam::111122223333:user/report-job"}
+  - {principal: user/report-job, action: "ec2:RunInstances", resource: "*"}
+account:
+  id: "111122223333"
+  policies:
+    report-writer:
+      Version: "2012-10-17"
+      Statement:
+        - {Sid: TooMuch, Effect: Allow, Action: "s3:*", Resource: "*"}
+  users:
+    report-job: {policies: [report-writer]}
+hints:
+  - Three needs, three statements. Each names one action and one resource.
+  - "ListBucket goes on arn:aws:s3:::sales-raw. GetObject goes on arn:aws:s3:::sales-raw/* (note the slash before the star)."
+  - "Without the slash, arn:aws:s3:::sales-raw* also matches a bucket named sales-raw-backup. Action wildcards such as s3:Put* let in PutObjectAcl and PutBucketPolicy."
+reference: |
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "ListRawBucket",
+        "Effect": "Allow",
+        "Action": "s3:ListBucket",
+        "Resource": "arn:aws:s3:::sales-raw"
+      },
+      {
+        "Sid": "ReadRawObjects",
+        "Effect": "Allow",
+        "Action": "s3:GetObject",
+        "Resource": "arn:aws:s3:::sales-raw/*"
+      },
+      {
+        "Sid": "WriteReports",
+        "Effect": "Allow",
+        "Action": "s3:PutObject",
+        "Resource": "arn:aws:s3:::sales-reports/*"
+      }
+    ]
+  }
+debrief: |
+  - Least privilege is written from the job description. Three verbs in the description, three actions in the policy.
+  - Wildcards in actions drift. s3:Put* meant PutObject the day it was written and now also means PutBucketPolicy and PutObjectAcl, either of which can make a bucket public.
+  - Wildcards in resources leak sideways. "sales-raw*" covers "sales-raw-backup". End bucket names exactly and put the slash before the object wildcard.
+  - Write and delete are separate. A job that only adds reports should not be able to remove last quarter's.

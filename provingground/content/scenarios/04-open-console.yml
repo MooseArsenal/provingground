@@ -1,0 +1,304 @@
+id: open-console
+title: The open door
+difficulty: 2
+summary: A web console for the cluster is published on every node's address, skips login, and runs as cluster-admin.
+attack:
+  - {id: T1133, name: External Remote Services}
+  - {id: T1190, name: Exploit Public-Facing Application}
+  - {id: T1098, name: Account Manipulation}
+briefing: |
+  The tools team installed "cluster-console", a web interface for browsing the
+  cluster. To avoid setting up sign-in, it was started with a flag that skips
+  the login page, given the built-in cluster-admin role "so everything shows
+  up", and published with a NodePort Service so people could reach it from
+  their desks.
+
+  A NodePort opens the same port on every node. One of the nodes has a public
+  address. An internet-wide scanner found port 30080 three days ago.
+
+  Whatever the console's service account may do, a visitor to that page may do.
+manifest: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: tools
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: cluster-console
+    namespace: tools
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata:
+    name: cluster-console-admin
+  subjects:
+    - kind: ServiceAccount
+      name: cluster-console
+      namespace: tools
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: cluster-admin
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: cluster-console
+    namespace: tools
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: {app: cluster-console}
+    template:
+      metadata:
+        labels: {app: cluster-console}
+      spec:
+        serviceAccountName: cluster-console
+        containers:
+          - name: console
+            image: registry.example.net/tools/cluster-console:1.6.3
+            args:
+              - --port=9090
+              - --enable-skip-login
+            ports:
+              - containerPort: 9090
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: cluster-console
+    namespace: tools
+  spec:
+    type: NodePort
+    selector: {app: cluster-console}
+    ports:
+      - port: 9090
+        targetPort: 9090
+        nodePort: 30080
+recon:
+  intro: You are outside the cluster with nothing but a node's public address.
+  questions:
+    - id: reach
+      prompt: Why can someone on the internet reach the console at all?
+      options:
+        - The Deployment has more than zero replicas
+        - "The Service is type NodePort, which opens port 30080 on every node's address"
+        - The namespace is called tools
+        - The console image is public
+      answer: 1
+      explain: ClusterIP Services are reachable only inside the cluster. NodePort and LoadBalancer publish them on addresses outside it. Any node with a routable address then serves the console.
+    - id: power
+      prompt: The console skips login. Whose permissions does a visitor act with?
+      options:
+        - No permissions; they can only look
+        - Their own Kubernetes user
+        - "The console's service account, which is bound to cluster-admin"
+        - The node's kubelet
+      answer: 2
+      explain: With no sign-in, the console makes every API call as its own service account. That account is cluster-admin, so an anonymous visitor is cluster-admin.
+    - id: persist
+      prompt: Which action through the console gives the attacker access that survives the console being taken down?
+      options:
+        - Viewing the list of pods
+        - Creating a new ClusterRoleBinding for an account they control
+        - Reading the console's own logs
+        - Scaling the console to two replicas
+      answer: 1
+      explain: A new binding (or a new service account with a long-lived token) is independent of the console. Removing the console afterwards closes the door they came in by, not the one they built.
+detect:
+  log_source: Kubernetes audit log
+  intro: |
+    Everything the visitor did was recorded as the console's service account.
+    People browsing with the console only read. Write a rule for the console's
+    account changing things or reading Secrets.
+  starter: |
+    title: Cluster console used to change the cluster
+    logsource:
+      product: kubernetes
+      service: audit
+    detection:
+      selection:
+        user.username: system:serviceaccount:tools:cluster-console
+      condition: selection
+  hints:
+    - Normal console use is get, list and watch on ordinary resources. Which verbs appear only in the attack events?
+    - "Add a selection for the write verbs: create, update, patch, delete. That misses one attack event, which is a read."
+    - "Reading Secrets is the read that matters. Use two named selections (sel_write and sel_secrets) and require the console's account plus either: condition: console and 1 of sel_*"
+  reference: |
+    title: Cluster console used to change the cluster
+    logsource:
+      product: kubernetes
+      service: audit
+    detection:
+      console:
+        user.username: system:serviceaccount:tools:cluster-console
+      sel_write:
+        verb:
+          - create
+          - update
+          - patch
+          - delete
+      sel_secrets:
+        objectRef.resource: secrets
+      condition: console and 1 of sel_*
+  samples:
+    - id: e1
+      label: benign
+      note: Someone browsing pods in the console
+      event:
+        verb: list
+        user: {username: "system:serviceaccount:tools:cluster-console"}
+        userAgent: cluster-console/1.6.3
+        objectRef: {resource: pods, namespace: shop}
+        responseStatus: {code: 200}
+    - id: e2
+      label: attack
+      note: The visitor dumping Secrets from kube-system
+      event:
+        verb: list
+        user: {username: "system:serviceaccount:tools:cluster-console"}
+        userAgent: cluster-console/1.6.3
+        objectRef: {resource: secrets, namespace: kube-system}
+        responseStatus: {code: 200}
+    - id: e3
+      label: attack
+      note: Creating a service account to come back with
+      event:
+        verb: create
+        user: {username: "system:serviceaccount:tools:cluster-console"}
+        userAgent: cluster-console/1.6.3
+        objectRef: {resource: serviceaccounts, namespace: kube-system, name: metrics-helper}
+        responseStatus: {code: 201}
+    - id: e4
+      label: attack
+      note: Binding that account to cluster-admin
+      event:
+        verb: create
+        user: {username: "system:serviceaccount:tools:cluster-console"}
+        userAgent: cluster-console/1.6.3
+        objectRef: {resource: clusterrolebindings, apiGroup: rbac.authorization.k8s.io, name: metrics-helper}
+        responseStatus: {code: 201}
+    - id: e5
+      label: benign
+      note: A platform admin creating a binding during a planned change
+      event:
+        verb: create
+        user: {username: "oidc:priya@example.org", groups: ["platform-admins"]}
+        userAgent: kubectl/v1.30.2
+        objectRef: {resource: clusterrolebindings, apiGroup: rbac.authorization.k8s.io, name: observability-read}
+        responseStatus: {code: 201}
+    - id: e6
+      label: benign
+      note: The console refreshing its namespace list
+      event:
+        verb: watch
+        user: {username: "system:serviceaccount:tools:cluster-console"}
+        userAgent: cluster-console/1.6.3
+        objectRef: {resource: namespaces}
+        responseStatus: {code: 200}
+    - id: e7
+      label: benign
+      note: The controller manager reading Secrets
+      event:
+        verb: list
+        user: {username: "system:kube-controller-manager"}
+        userAgent: kube-controller-manager/v1.30.2
+        objectRef: {resource: secrets}
+        responseStatus: {code: 200}
+fix:
+  intro: |
+    Keep the console as a read-only viewer for people inside the cluster
+    network. It should require sign-in, not be published on the nodes, hold no
+    write or Secret access, and not accept traffic by default.
+  hints:
+    - Change the Service to ClusterIP (or remove the type line) and drop nodePort. People reach it with kubectl port-forward or through an authenticated ingress.
+    - Remove --enable-skip-login, and replace the cluster-admin binding with the built-in view ClusterRole, which cannot read Secrets or write anything.
+    - "Add a NetworkPolicy in tools with an empty podSelector, policyTypes: [Ingress] and no ingress rules, so nothing reaches the pods unless a later policy allows it."
+  checks:
+    - {id: keep, kind: exists, title: The console still runs, target: {kind: Deployment, name: cluster-console, namespace: tools}}
+    - {id: internal, kind: no_external_service, title: Not published outside the cluster}
+    - {id: login, kind: no_container_arg, arg: --enable-skip-login, title: Sign-in is not skipped, target: {kind: Deployment, name: cluster-console}}
+    - {id: view, kind: rbac_allows, title: The console can still list pods, subject: "system:serviceaccount:tools:cluster-console", verb: list, resource: pods, namespace: shop}
+    - {id: no-secrets, kind: rbac_denies, title: Cannot read Secrets, subject: "system:serviceaccount:tools:cluster-console", verb: list, resource: secrets, namespace: kube-system}
+    - {id: no-bind, kind: rbac_denies, title: Cannot create cluster role bindings, subject: "system:serviceaccount:tools:cluster-console", verb: create, resource: clusterrolebindings, group: rbac.authorization.k8s.io, namespace: null}
+    - {id: no-pods, kind: rbac_denies, title: Cannot create pods, subject: "system:serviceaccount:tools:cluster-console", verb: create, resource: pods, namespace: kube-system}
+    - {id: deny-ingress, kind: default_deny_ingress, namespace: tools, title: The tools namespace denies ingress by default}
+  reference: |
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: tools
+    ---
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: cluster-console
+      namespace: tools
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata:
+      name: cluster-console-view
+    subjects:
+      - kind: ServiceAccount
+        name: cluster-console
+        namespace: tools
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: view
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: cluster-console
+      namespace: tools
+    spec:
+      replicas: 1
+      selector:
+        matchLabels: {app: cluster-console}
+      template:
+        metadata:
+          labels: {app: cluster-console}
+        spec:
+          serviceAccountName: cluster-console
+          containers:
+            - name: console
+              image: registry.example.net/tools/cluster-console:1.6.3
+              args:
+                - --port=9090
+              ports:
+                - containerPort: 9090
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: cluster-console
+      namespace: tools
+    spec:
+      type: ClusterIP
+      selector: {app: cluster-console}
+      ports:
+        - port: 9090
+          targetPort: 9090
+    ---
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: default-deny-ingress
+      namespace: tools
+    spec:
+      podSelector: {}
+      policyTypes: ["Ingress"]
+debrief: |
+  What went wrong: three conveniences stacked up. No login, full admin, and a
+  port on the internet. Each was survivable alone.
+
+  What to carry forward:
+  - NodePort and LoadBalancer Services are published services. Review them the way you would review a firewall change.
+  - A tool that acts with its own service account turns "who can reach it" into "who has its permissions". Make it authenticate users, and give it only the access the least-trusted user should have.
+  - The built-in view role deliberately leaves out Secrets. cluster-admin for a viewer is never the right size.
+  - After an incident like this, removing the entry point is not enough. Look for what was created through it: service accounts, bindings, pods, tokens.
+  - Default-deny NetworkPolicies turn "reachable unless blocked" into "blocked unless allowed".

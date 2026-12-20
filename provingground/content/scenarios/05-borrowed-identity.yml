@@ -1,0 +1,279 @@
+id: borrowed-identity
+title: Borrowed identity
+difficulty: 2
+summary: A thumbnail service fetches any URL it is given, including files on its own disk, and its service account token is one of those files.
+attack:
+  - {id: T1528, name: Steal Application Access Token}
+  - {id: T1552.001, name: "Unsecured Credentials: Credentials In Files"}
+briefing: |
+  "thumbnailer" takes a URL from the user, fetches the image and returns a
+  small copy. It does not check the URL's scheme, so it will also return
+  file:// paths from its own filesystem: a server-side request forgery.
+
+  The pod never talks to the Kubernetes API. It still has a service account
+  token mounted, because that is the default, and that account was given read
+  access to Secrets in the web namespace "in case we need it later".
+
+  A token read through the SSRF works from anywhere that can reach the API
+  server. The attacker does not need to stay in the pod.
+manifest: |
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: web
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: thumbnailer
+    namespace: web
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata:
+    name: thumbnailer
+    namespace: web
+  rules:
+    - apiGroups: [""]
+      resources: ["secrets", "configmaps"]
+      verbs: ["get", "list"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: thumbnailer
+    namespace: web
+  subjects:
+    - kind: ServiceAccount
+      name: thumbnailer
+      namespace: web
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: Role
+    name: thumbnailer
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: thumbnailer
+    namespace: web
+  spec:
+    replicas: 3
+    selector:
+      matchLabels: {app: thumbnailer}
+    template:
+      metadata:
+        labels: {app: thumbnailer}
+      spec:
+        serviceAccountName: thumbnailer
+        containers:
+          - name: app
+            image: registry.example.net/web/thumbnailer:1.4.0
+            ports:
+              - containerPort: 8000
+recon:
+  intro: You can make the thumbnailer fetch any URL and see what comes back.
+  questions:
+    - id: path
+      prompt: Which URL returns the pod's Kubernetes credential?
+      options:
+        - "file:///etc/hostname"
+        - "file:///var/run/secrets/kubernetes.io/serviceaccount/token"
+        - "http://thumbnailer.web.svc/healthz"
+        - "file:///proc/cpuinfo"
+      answer: 1
+      explain: Every pod that mounts a service account token has it at that path, alongside the cluster's CA certificate and the namespace name. It is a signed JWT the API server accepts as proof of identity.
+    - id: default
+      prompt: The manifest never mentions a token. Why is one mounted?
+      options:
+        - The image adds it
+        - "Kubernetes mounts the service account's token into every pod unless automountServiceAccountToken is false"
+        - The Service creates it
+        - It is only mounted in privileged pods
+      answer: 1
+      explain: Automounting is on by default. A pod that never calls the API still carries a credential for it, unless the pod spec or the service account turns the mount off.
+    - id: worth
+      prompt: What is this particular token worth?
+      options:
+        - Nothing; the app does not use it
+        - Read access to every Secret and ConfigMap in the web namespace
+        - Full control of the cluster
+        - Access to the node's filesystem
+      answer: 1
+      explain: The Role grants get and list on secrets and configmaps, and the RoleBinding limits it to web. Whether the app uses the token is irrelevant; RBAC decides its value.
+detect:
+  log_source: Kubernetes audit log
+  intro: |
+    The thumbnailer never calls the Kubernetes API. Any request carrying its
+    identity is therefore someone else using its token. Write a rule for that,
+    and take care not to fire on requests that merely mention the thumbnailer.
+  starter: |
+    title: Thumbnailer token used against the API
+    logsource:
+      product: kubernetes
+      service: audit
+    detection:
+      selection:
+        objectRef.name|contains: thumbnailer
+      condition: selection
+  hints:
+    - The starter matches on the object being asked about. The kubelet and the deployment controller ask about thumbnailer objects all day. The signal is who is asking.
+    - "Select on user.username: system:serviceaccount:web:thumbnailer. For a service account that should be silent, that is the whole rule."
+    - Check that all three attack events carry that username, including the one that was refused.
+  reference: |
+    title: Thumbnailer token used against the API
+    logsource:
+      product: kubernetes
+      service: audit
+    detection:
+      selection:
+        user.username: system:serviceaccount:web:thumbnailer
+      condition: selection
+  samples:
+    - id: e1
+      label: benign
+      note: The kubelet reporting status for a thumbnailer pod
+      event:
+        verb: patch
+        user: {username: "system:node:worker-1", groups: ["system:nodes"]}
+        userAgent: kubelet/v1.30.2
+        sourceIPs: ["172.18.0.3"]
+        objectRef: {resource: pods, subresource: status, namespace: web, name: thumbnailer-6c8f9d-x2x4q}
+        responseStatus: {code: 200}
+    - id: e2
+      label: attack
+      note: The stolen token asking what it is allowed to do
+      event:
+        verb: create
+        user: {username: "system:serviceaccount:web:thumbnailer"}
+        userAgent: kubectl/v1.29.0
+        sourceIPs: ["198.51.100.77"]
+        objectRef: {resource: selfsubjectrulesreviews, apiGroup: authorization.k8s.io}
+        responseStatus: {code: 201}
+    - id: e3
+      label: attack
+      note: Listing Secrets in web from outside the cluster
+      event:
+        verb: list
+        user: {username: "system:serviceaccount:web:thumbnailer"}
+        userAgent: curl/8.5.0
+        sourceIPs: ["198.51.100.77"]
+        objectRef: {resource: secrets, namespace: web}
+        responseStatus: {code: 200}
+    - id: e4
+      label: benign
+      note: The deployment controller scaling the thumbnailer
+      event:
+        verb: update
+        user: {username: "system:serviceaccount:kube-system:deployment-controller"}
+        userAgent: kube-controller-manager/v1.30.2
+        sourceIPs: ["172.18.0.2"]
+        objectRef: {resource: replicasets, namespace: web, name: thumbnailer-6c8f9d}
+        responseStatus: {code: 200}
+    - id: e5
+      label: attack
+      note: Trying another namespace (refused)
+      event:
+        verb: list
+        user: {username: "system:serviceaccount:web:thumbnailer"}
+        userAgent: curl/8.5.0
+        sourceIPs: ["198.51.100.77"]
+        objectRef: {resource: secrets, namespace: billing}
+        responseStatus: {code: 403}
+    - id: e6
+      label: benign
+      note: A developer looking at the thumbnailer Deployment
+      event:
+        verb: get
+        user: {username: "oidc:lena@example.org"}
+        userAgent: kubectl/v1.30.2
+        sourceIPs: ["203.0.113.57"]
+        objectRef: {resource: deployments, namespace: web, name: thumbnailer}
+        responseStatus: {code: 200}
+    - id: e7
+      label: benign
+      note: A neighbouring app in web reading its own Secret
+      event:
+        verb: get
+        user: {username: "system:serviceaccount:web:cart-api"}
+        userAgent: cart-api/5.1.0
+        sourceIPs: ["10.244.2.31"]
+        objectRef: {resource: secrets, namespace: web, name: cart-api-db}
+        responseStatus: {code: 200}
+fix:
+  intro: |
+    The SSRF itself is an application bug for the developers. Your job is to
+    make sure the next bug like it finds nothing worth taking: no token in the
+    pod, no permissions behind the account, and a container that is hard to
+    use as a foothold.
+  hints:
+    - "Set automountServiceAccountToken: false in the pod spec. The app does not call the API, so nothing breaks."
+    - Delete the Role and RoleBinding. An account with no bindings can do nothing even if a token appears again.
+    - "Harden the container: runAsNonRoot: true, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities.drop: [ALL]."
+  checks:
+    - {id: keep, kind: exists, title: The thumbnailer still runs, target: {kind: Deployment, name: thumbnailer, namespace: web}}
+    - {id: no-token, kind: pod, rule: no_token_automount, title: No service account token is mounted, target: {kind: Deployment, name: thumbnailer}}
+    - {id: no-secrets, kind: rbac_denies, title: The account cannot read Secrets, subject: "system:serviceaccount:web:thumbnailer", verb: list, resource: secrets, namespace: web}
+    - {id: no-config, kind: rbac_denies, title: The account cannot read ConfigMaps, subject: "system:serviceaccount:web:thumbnailer", verb: get, resource: configmaps, namespace: web}
+    - {id: non-root, kind: pod, rule: run_as_non_root, title: Does not run as root, target: {kind: Deployment, name: thumbnailer}}
+    - {id: no-escalation, kind: pod, rule: no_privilege_escalation, title: Cannot gain privileges, target: {kind: Deployment, name: thumbnailer}}
+    - {id: read-only, kind: pod, rule: read_only_root, title: Root filesystem is read-only, target: {kind: Deployment, name: thumbnailer}}
+    - {id: drop-caps, kind: pod, rule: drop_all_capabilities, title: Drops all capabilities, target: {kind: Deployment, name: thumbnailer}}
+  reference: |
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: web
+    ---
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: thumbnailer
+      namespace: web
+    automountServiceAccountToken: false
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: thumbnailer
+      namespace: web
+    spec:
+      replicas: 3
+      selector:
+        matchLabels: {app: thumbnailer}
+      template:
+        metadata:
+          labels: {app: thumbnailer}
+        spec:
+          serviceAccountName: thumbnailer
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+          containers:
+            - name: app
+              image: registry.example.net/web/thumbnailer:1.4.0
+              ports:
+                - containerPort: 8000
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}
+debrief: |
+  What went wrong: an application bug met a credential the application never
+  needed. The bug was the developers'; the credential was a platform default
+  nobody turned off.
+
+  What to carry forward:
+  - Turn off token automounting for every workload that does not call the Kubernetes API. Most do not.
+  - Never grant permissions "in case". Unused permissions are only ever used by attackers.
+  - A stolen token works from outside the pod. Source address and user agent in the audit log are how you notice it has travelled.
+  - For an identity that should be silent, the best detection is the simplest one: any use at all.
+  - The same pattern exists in the cloud. An SSRF that reaches the instance metadata service returns the instance role's credentials. The fix has the same shape: remove the reachable credential, shrink the role, and add a default-deny egress rule.
