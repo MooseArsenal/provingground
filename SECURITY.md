@@ -11,8 +11,9 @@ what happened, and what you expected.
 A single-user training tool that runs on the learner's machine. It contains
 deliberately insecure Kubernetes manifests and IAM policies **as text to be
 read and corrected**. It does not deploy them, and it does not connect to any
-cluster, cloud account or other system. The credentials that appear in
-scenarios are placeholders written for the exercise.
+cluster, cloud account or other system, unless the operator turns on live mode
+(below). The credentials that appear in scenarios are placeholders written for
+the exercise.
 
 Do not apply the "as deployed" manifests to a cluster you care about.
 
@@ -24,7 +25,8 @@ Do not apply the "as deployed" manifests to a cluster you care about.
 | **Browser-borne attacks** | Requests are refused unless the `Host` header is one the server was started for (DNS rebinding). State-changing requests must be same-origin and `application/json`, so another site cannot submit through the learner's browser. |
 | **Response headers** | `Content-Security-Policy: default-src 'self'` with no inline script or style, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`; API responses are `no-store`. No API docs endpoint. |
 | **Untrusted input** | Manifests and rules are parsed with a safe YAML loader that also refuses aliases; policies with plain JSON. Everything is size-, count- and depth-limited. Wildcards are matched with a linear-time walk; no regular expression is built from learner input. Unknown policy elements and rule modifiers are errors. |
-| **No execution** | Nothing a learner submits is run, applied or sent anywhere. Submissions are graded and discarded; only progress (solved stages, attempt and hint counts) is stored. |
+| **No execution** | By default nothing a learner submits is run, applied or sent anywhere. Submissions are graded and discarded; only progress (solved stages, attempt and hint counts) is stored. |
+| **Live mode (opt-in)** | Off unless `PROVINGGROUND_LIVE=1`, and refused on any non-loopback bind. It talks only to a kind cluster named `provingground` that it created, through its own kubeconfig, and checks before every use that the kubeconfig points at loopback. Programs are started with argument lists, never a shell; learner text reaches `kubectl` only as JSON on standard input after strict parsing and rebuilding (metadata reduced to name, namespace and labels). Workload kinds are server-side dry runs only, so no container is started from learner input. Objects are confined to the scenario's namespaces; built-in cluster roles and system namespaces are refused. One cluster operation at a time, rate limited. |
 | **Rendering** | The interface writes text with `textContent` only. It never builds HTML from server or learner text. |
 | **Answer disclosure** | Quiz answers, reference rules, reference fixes, hints and debriefs stay on the server until earned. |
 | **Rate limiting** | Per client address, in process: submissions and wrong access tokens. |
