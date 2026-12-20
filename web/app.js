@@ -381,11 +381,13 @@
             row.appendChild(mk);
             box.appendChild(el('p', { class: 'small muted', text: 'Creates a kind cluster named "' + st.cluster_name + '" in Docker. The first time, kind downloads its node image.' }));
           }
+          if (!running) row.appendChild(el('button', { class: 'btn', type: 'button', text: 'Re-check', onclick: function () { refresh(); } }));
           box.appendChild(row);
           if (running) timer = setTimeout(refresh, 3000);
         }
         function showResult(r) {
-          clear(out).appendChild(notice(r.ok ? 'ok' : 'warn', r.ok ? 'The live API server agrees with every access check.' : 'The live cluster does not agree yet.'));
+          if (r.ok === null) clear(out).appendChild(notice('info', 'The API server accepted the manifest. This scenario has no access checks to ask a cluster; its checks are about the pod itself, so read the Pod Security notes below.'));
+          else clear(out).appendChild(notice(r.ok ? 'ok' : 'warn', r.ok ? 'The live API server agrees with every access check.' : 'The live cluster does not agree yet.'));
           r.errors.forEach(function (e) { out.appendChild(notice('error', e)); });
           if (r.checks.length) out.appendChild(el('ul', { class: 'checks' }, r.checks.map(function (c) {
             var li = line(c.agrees, c.title);

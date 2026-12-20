@@ -23,12 +23,13 @@ class FakeCluster:
         self.objects: list[dict] = []
         self.dry_run: list[dict] = []
         self.server = server
+        self.cgroup = "2"
 
     def __call__(self, args, stdin, timeout):
         self.calls.append((list(args), stdin))
         tool, rest = args[0], args[1:]
         if tool == "docker":
-            return 0, "27.0.0\n", ""
+            return 0, (self.cgroup if "{{.CgroupVersion}}" in rest else "27.0.0") + "\n", ""
         if tool == "kind":
             if rest[:2] == ["get", "clusters"]:
                 return 0, ("provingground\n" if self.exists else ""), ""
@@ -222,7 +223,8 @@ def test_every_scenario_reference_passes_live_and_stays_in_bounds(cluster):
     for sid, doc in content.scenarios().items():
         assert not set(live.scenario_namespaces(doc)) & live.PROTECTED_NAMESPACES
         result = live.verify(sid, doc, doc["fix"]["reference"])
-        assert result["ok"], (sid, result)
+        assert result["ok"] is (True if result["checks"] else None), (sid, result)
+        assert result["errors"] == []
 
 
 def test_programs_start_without_a_shell(monkeypatch):
@@ -235,3 +237,15 @@ def test_programs_start_without_a_shell(monkeypatch):
     rc, out, _ = live._default_runner(["kubectl", "get", "pods; rm -rf /"], None, 5)
     assert rc == 0 and seen["shell"] is False and isinstance(seen["args"], list)
     assert seen["env"]["KUBECONFIG"] == str(live.kubeconfig_path())
+
+
+def test_cgroup_v1_hosts_get_a_kubelet_patch(cluster):
+    live.start("create", background=False)
+    assert "--config" not in next(c[0] for c in cluster.calls if c[0][:2] == ["kind", "create"])
+    live.start("delete", background=False)
+    cluster.calls.clear()
+    cluster.cgroup = "1"
+    live.start("create", background=False)
+    args = next(c[0] for c in cluster.calls if c[0][:2] == ["kind", "create"])
+    config = args[args.index("--config") + 1]
+    assert "failCgroupV1: false" in open(config, encoding="utf-8").read()

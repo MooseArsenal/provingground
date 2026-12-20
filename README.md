@@ -88,6 +88,8 @@ and `kubectl`, and it is off unless you start the server with:
 PROVINGGROUND_LIVE=1 .venv/Scripts/python -m server
 ```
 
+On Windows, `winget install Kubernetes.kind` installs kind; open a new terminal afterwards so it is on your PATH. Docker hosts that still use cgroup v1 (some Docker Desktop and WSL 2 setups) are detected, and the cluster is created with the kubelet setting that lets current Kubernetes start there.
+
 The Fix tab of every scenario then shows a **Live cluster** panel:
 
 1. **Create cluster** starts a kind cluster named `provingground` inside Docker. The first time, kind downloads its node image.

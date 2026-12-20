@@ -93,6 +93,12 @@ def _clip(text: str) -> str:
     return text if len(text) <= _MAX_OUTPUT else text[:_MAX_OUTPUT] + " …"
 
 
+def _tail(text: str) -> str:
+    """The end of a long tool error, which is where the cause is."""
+    text = " ".join((text or "").split())
+    return text if len(text) <= _MAX_OUTPUT else "… " + text[-_MAX_OUTPUT:]
+
+
 # ── configuration ────────────────────────────────────────────────
 
 def _is_loopback(host: str) -> bool:
@@ -155,6 +161,24 @@ _job = {"action": "", "state": "idle", "message": ""}
 _status_cache: tuple[float, dict] | None = None
 
 
+# Recent Kubernetes refuses to start on cgroup v1 unless told otherwise, and
+# Docker Desktop on some WSL 2 kernels still runs cgroup v1.
+_CGROUP_V1_CONFIG = """kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: KubeletConfiguration
+        failCgroupV1: false
+"""
+
+
+def _docker_cgroup_v1() -> bool:
+    rc, out, _ = _run("docker", ["info", "--format", "{{.CgroupVersion}}"], timeout=10)
+    return rc == 0 and out.strip() == "1"
+
+
 def _cluster_exists() -> bool:
     rc, out, _ = _run("kind", ["get", "clusters"], timeout=20)
     return rc == 0 and CLUSTER in out.split()
@@ -187,15 +211,19 @@ def _work(action: str) -> None:
         path = kubeconfig_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         if action == "create":
-            rc, _, err = _run("kind", ["create", "cluster", "--name", CLUSTER, "--kubeconfig", str(path),
-                                       "--wait", "120s"], timeout=900)
+            args = ["create", "cluster", "--name", CLUSTER, "--kubeconfig", str(path), "--wait", "120s"]
+            if _docker_cgroup_v1():
+                config = path.with_name("kind-config.yaml")
+                config.write_text(_CGROUP_V1_CONFIG, encoding="utf-8")
+                args += ["--config", str(config)]
+            rc, _, err = _run("kind", args, timeout=900)
         else:
             rc, _, err = _run("kind", ["delete", "cluster", "--name", CLUSTER, "--kubeconfig", str(path)],
                               timeout=180)
             if rc == 0:
                 path.unlink(missing_ok=True)
         _job.update(state="done" if rc == 0 else "error",
-                    message="" if rc == 0 else _clip(err) or f"kind exited with {rc}")
+                    message="" if rc == 0 else _tail(err) or f"kind exited with {rc}")
     except Exception as exc:  # noqa: BLE001 - the thread must always release the lock
         _job.update(state="error", message=_clip(str(exc)))
     finally:
@@ -342,7 +370,8 @@ def verify(sid: str, doc: dict, text: str) -> dict:
             got, note = _can_i(check)
             checks.append({"id": check["id"], "title": check["title"], "expected": want,
                            "answer": got, "agrees": got == want, "note": note})
-        ok = not errors and all(c["agrees"] for c in checks)
+        # With no access checks there is nothing for the cluster to agree with: report neither pass nor fail.
+        ok = False if errors else (all(c["agrees"] for c in checks) if checks else None)
         return {"ok": ok, "applied": len(apply), "dry_run": len(dry), "skipped": skipped,
                 "checks": checks, "pod_security": pod_security[:20], "errors": errors,
                 "namespaces": namespaces}
