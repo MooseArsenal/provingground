@@ -20,6 +20,15 @@ against a local `kind` cluster on your own machine.
 
 Part of the MooseArsenal suite; it shares the suite's theme and conventions.
 
+![The range: six Kubernetes scenarios and seven identity puzzles](docs/screenshots/range.png)
+
+| | |
+|---|---|
+| ![Fix stage: the manifest editor beside the checks it must pass](docs/screenshots/scenario-fix.png) | ![Detect stage: a rule tested against labelled events](docs/screenshots/scenario-detect.png) |
+| **Fix**: edit the manifest until every check passes | **Detect**: write a rule that catches the abuse and nothing else |
+| ![An identity puzzle on IAM policy evaluation](docs/screenshots/iam-puzzle.png) | ![The range in dark mode](docs/screenshots/range-dark.png) |
+| **Identity trainer**: decide what a policy really allows | Light by default, with a dark mode |
+
 ## What is in the range
 
 | Scenario | The mistake | ATT&CK |
