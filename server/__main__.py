@@ -10,6 +10,8 @@ Environment:
   PROVINGGROUND_BEHIND_TLS      set to 1 behind an HTTPS reverse proxy
   PROVINGGROUND_PUBLIC_HOST     extra host[:port] the app is reached at (behind a proxy)
   PROVINGGROUND_ALLOW_INSECURE  set to 1 to permit a non-loopback bind without TLS
+  PROVINGGROUND_LIVE            set to 1 to allow checking fixes on a local kind cluster
+                                (loopback binds only; needs Docker, kind and kubectl)
 """
 import ipaddress
 import os

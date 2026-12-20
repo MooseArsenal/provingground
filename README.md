@@ -13,9 +13,10 @@ can escalate to administrator, close an escalation path, and write a
 least-privilege policy. A **policy sandbox** evaluates any IAM policy you paste
 and explains the decision.
 
-Proving Ground grades documents. It never connects to a cluster or a cloud
-account, needs no Docker or cloud credentials, and nothing you submit is
-executed or stored.
+Proving Ground grades documents. By default it never connects to a cluster or a
+cloud account, needs no Docker or cloud credentials, and nothing you submit is
+executed or stored. An optional [live mode](#live-mode-optional) checks a fix
+against a local `kind` cluster on your own machine.
 
 Part of the MooseArsenal suite; it shares the suite's theme and conventions.
 
@@ -63,6 +64,7 @@ Open http://127.0.0.1:8040. Progress is kept in `data/provingground.db`.
 | `PROVINGGROUND_BEHIND_TLS` | unset | Set to `1` behind an HTTPS reverse proxy |
 | `PROVINGGROUND_PUBLIC_HOST` | unset | Extra `host[:port]` the app is reached at |
 | `PROVINGGROUND_ALLOW_INSECURE` | unset | Set to `1` to allow a non-loopback bind without TLS |
+| `PROVINGGROUND_LIVE` | unset | Set to `1` to turn on live mode (loopback binds only) |
 
 ## How grading works
 
@@ -75,12 +77,37 @@ Open http://127.0.0.1:8040. Progress is kept in `data/provingground.db`.
 Reference rules, reference fixes, debriefs and hints are released by the server
 only when earned. They are not in the page before then.
 
+## Live mode (optional)
+
+The offline fix checks reason about your manifest. Live mode asks a real
+Kubernetes API server instead. It needs [Docker](https://docs.docker.com/get-docker/)
+running, [`kind`](https://kind.sigs.k8s.io/docs/user/quick-start/#installation)
+and `kubectl`, and it is off unless you start the server with:
+
+```bash
+PROVINGGROUND_LIVE=1 .venv/Scripts/python -m server
+```
+
+The Fix tab of every scenario then shows a **Live cluster** panel:
+
+1. **Create cluster** starts a kind cluster named `provingground` inside Docker. The first time, kind downloads its node image.
+2. **Verify on the cluster** resets the scenario's namespaces, applies your manifest, and runs `kubectl auth can-i` for each of the scenario's access checks, impersonating the service account in question. You see the API server's own yes or no next to what the scenario expects.
+3. **Delete cluster** removes it.
+
+What live mode does and does not do:
+
+- **Nothing from your manifest ever runs.** RBAC objects, ConfigMaps, Secrets, Services and NetworkPolicies are applied. Anything that would start a pod (Deployment, DaemonSet, Pod, Job and so on) is sent as a server-side dry run: the API server validates and admits it, and nothing is created. The scenario images are fictional and would not pull anyway.
+- **It also reports Pod Security.** The dry run is made in namespaces labelled to warn at the `restricted` Pod Security level, so you see what that profile would still flag. This is information, not a pass or fail.
+- **It only touches its own cluster.** It uses a kubeconfig in `data/live/`, never `~/.kube/config` or your current context, and refuses to proceed if that file points anywhere but this machine.
+- **Your objects are confined.** They must sit in the scenario's namespaces, and built-in cluster roles cannot be changed.
+- Live results are a second opinion. Points and progress still come from the offline checks.
+
 ## Limits
 
 - This is not a cluster. Fix checks reason about the manifest; they do not prove a workload would start. Admission control, CNI behaviour and image contents are out of scope.
 - The IAM evaluator covers identity policies, permissions boundaries and role trust. It does not model resource policies, SCPs, session policies or cross-account access, and it refuses policy elements it does not understand rather than guessing.
 - The RBAC evaluator covers Roles, ClusterRoles and their bindings. It models four built-in ClusterRoles approximately (`cluster-admin`, `admin`, `edit`, `view`) and ignores aggregation.
-- There is no live-cluster mode yet. Every scenario's manifest is written so one can be added on a local `kind` cluster.
+- Live mode verifies access control and admission, not exploitation: no workload runs, so it cannot show an attack succeeding or failing end to end.
 
 ## Adding content
 

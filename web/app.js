@@ -337,10 +337,74 @@
           el('div', { class: 'panel stack' }, [el('h2', { text: 'Fix the manifest' }), el('p', { class: 'prose muted', text: f.intro }), ta, el('div', { class: 'row' }, [btn, resetBtn]), out]),
           el('div', { class: 'stack' }, [
             el('div', { class: 'panel' }, [el('h2', { text: 'Checks' }), checks]),
+            livePanel(function () { return ta.value; }),
             el('div', { class: 'panel' }, [el('h2', { text: 'Hints' }), hintBox(f.hints || [], f.hint_count, function () { return api('POST', '/api/scenarios/' + id + '/hint', { stage: 'fix' }); })]),
             f.reference ? el('details', { class: 'policy' }, [el('summary', { text: 'Reference fix' }), el('pre', { text: f.reference })]) : null
           ])
         ]);
+      }
+      function livePanel(getManifest) {
+        var box = el('div', { class: 'stack' }, [el('p', { class: 'small muted', text: 'Checking…' })]);
+        var out = el('div');
+        var timer = null;
+        function line(ok, text) { return el('li', { class: ok ? 'pass' : 'fail' }, [el('span', { class: 'mark', text: ok ? '✓' : '✗' }), el('span', { text: text })]); }
+        function cluster(action, button) {
+          busy(button, api('POST', '/api/live/cluster', { action: action, confirm: true })).then(refresh)
+            .catch(function (e) { clear(out).appendChild(notice('error', e.message)); });
+        }
+        function render(st) {
+          clear(box);
+          if (!st.enabled) { box.appendChild(el('p', { class: 'small muted', text: st.reason })); return; }
+          var running = st.job && st.job.state === 'running';
+          box.appendChild(el('ul', { class: 'checks' }, [
+            line(st.tools.docker && st.docker_running, st.tools.docker ? (st.docker_running ? 'Docker is running' : 'Docker is installed but not running') : 'Docker is not installed'),
+            line(st.tools.kind, st.tools.kind ? 'kind is installed' : 'kind is not installed'),
+            line(st.tools.kubectl, st.tools.kubectl ? 'kubectl is installed' : 'kubectl is not installed'),
+            line(st.cluster, st.cluster ? 'Cluster "' + st.cluster_name + '" is up' : (running && st.job.action === 'create' ? 'Creating the cluster… this takes a minute or two' : 'No cluster yet'))
+          ]));
+          if (st.job && st.job.state === 'error') box.appendChild(notice('error', 'Last cluster step failed: ' + st.job.message));
+          var ready = st.tools.docker && st.docker_running && st.tools.kind && st.tools.kubectl;
+          var row = el('div', { class: 'row' });
+          if (st.cluster) {
+            var go = el('button', { class: 'btn primary', type: 'button', text: 'Verify on the cluster' });
+            go.addEventListener('click', function () {
+              clear(out).appendChild(el('p', { class: 'small muted', text: 'Applying and asking the API server… up to a minute.' }));
+              busy(go, api('POST', '/api/scenarios/' + id + '/live', { manifest: getManifest() })).then(showResult)
+                .catch(function (e) { clear(out).appendChild(notice('error', e.message)); });
+            });
+            var del = el('button', { class: 'btn', type: 'button', text: 'Delete cluster' });
+            del.addEventListener('click', function () { cluster('delete', del); });
+            row.appendChild(go); row.appendChild(del);
+          } else if (ready && !running) {
+            var mk = el('button', { class: 'btn', type: 'button', text: 'Create cluster' });
+            mk.addEventListener('click', function () { cluster('create', mk); });
+            row.appendChild(mk);
+            box.appendChild(el('p', { class: 'small muted', text: 'Creates a kind cluster named "' + st.cluster_name + '" in Docker. The first time, kind downloads its node image.' }));
+          }
+          box.appendChild(row);
+          if (running) timer = setTimeout(refresh, 3000);
+        }
+        function showResult(r) {
+          clear(out).appendChild(notice(r.ok ? 'ok' : 'warn', r.ok ? 'The live API server agrees with every access check.' : 'The live cluster does not agree yet.'));
+          r.errors.forEach(function (e) { out.appendChild(notice('error', e)); });
+          if (r.checks.length) out.appendChild(el('ul', { class: 'checks' }, r.checks.map(function (c) {
+            var li = line(c.agrees, c.title);
+            li.appendChild(el('span', { class: 'why', text: c.answer ? 'kubectl auth can-i answered "' + c.answer + '" (expected "' + c.expected + '")' : c.note }));
+            return li;
+          })));
+          out.appendChild(el('p', { class: 'small muted', text: r.applied + ' object(s) applied, ' + r.dry_run + ' workload(s) checked by server-side dry run (never started).' }));
+          if (r.pod_security.length) out.appendChild(el('details', { class: 'policy' }, [el('summary', { text: 'What the "restricted" Pod Security profile would still flag (' + r.pod_security.length + ')' }), el('ul', { class: 'small' }, r.pod_security.map(function (w) { return el('li', { text: w }); }))]));
+          if (r.skipped.length) out.appendChild(el('ul', { class: 'small muted' }, r.skipped.map(function (w) { return el('li', { text: w }); })));
+        }
+        function refresh() {
+          if (timer) { clearTimeout(timer); timer = null; }
+          if (!panel.isConnected && panel.dataset.shown) return;      // the learner moved on: stop polling
+          panel.dataset.shown = '1';
+          return api('GET', '/api/live').then(render).catch(function (e) { clear(box).appendChild(el('p', { class: 'small muted', text: e.message })); });
+        }
+        var panel = el('div', { class: 'panel stack' }, [el('h2', { text: 'Live cluster' }), el('p', { class: 'small muted', text: 'Optional: apply your fix to a local kind cluster and let a real API server answer the access checks.' }), box, out]);
+        setTimeout(refresh, 0);
+        return panel;
       }
       function tabDebrief() {
         if (!s.debrief) {

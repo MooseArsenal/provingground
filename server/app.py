@@ -3,8 +3,11 @@ Proving Ground: FastAPI application.
 
 A training range for cloud and Kubernetes security that runs entirely on the
 learner's machine. It grades documents: manifests, detection rules and IAM
-policies. It never connects to a cluster, a cloud account or any other system,
-and nothing a learner submits is executed or stored.
+policies. By default it never connects to a cluster, a cloud account or any
+other system, and nothing a learner submits is executed or stored.
+
+The one exception is opt-in live mode (server/live.py, PROVINGGROUND_LIVE=1),
+which checks a fix against a local kind cluster that Proving Ground created.
 
 Security posture (see server/security.py):
   * loopback by default; a network bind needs an access token and TLS;
@@ -28,7 +31,7 @@ from pydantic import BaseModel, Field
 
 from provingground import __version__, content, detect, iam, manifests
 
-from . import store
+from . import live, store
 from .security import (BodyLimitMiddleware, HostCheckMiddleware, RateLimiter,
                        SecurityHeadersMiddleware, token_matches)
 
@@ -41,6 +44,7 @@ _BEHIND_TLS = os.environ.get("PROVINGGROUND_BEHIND_TLS") == "1" or bool(
 _grade_limiter = RateLimiter(limit=90, window_seconds=60)     # submissions / minute
 _api_limiter = RateLimiter(limit=900, window_seconds=60)
 _token_limiter = RateLimiter(limit=20, window_seconds=300)    # wrong tokens / 5 min
+_live_limiter = RateLimiter(limit=12, window_seconds=60)      # live cluster operations / minute
 
 
 def _allowed() -> tuple[set[str], set[str]]:
@@ -146,11 +150,17 @@ class ResetIn(BaseModel):
     confirm: bool
 
 
+class ClusterIn(BaseModel):
+    action: str = Field(pattern="^(create|delete)$")
+    confirm: bool
+
+
 # ── routes ───────────────────────────────────────────────────────
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "version": __version__, "token_required": bool(_TOKEN)}
+    return {"status": "ok", "version": __version__, "token_required": bool(_TOKEN),
+            "live": live.enabled()}
 
 
 @app.get("/api/overview", dependencies=[Depends(guard)])
@@ -286,6 +296,40 @@ async def sandbox(body: SandboxIn):
     decision = iam.evaluate([("policy", policy)], body.action, body.resource,
                             dict(body.context), boundary)
     return decision.to_dict() | {"breadth": iam.breadth(policy)}
+
+
+# ── live mode (opt-in; see server/live.py) ───────────────────────
+# Plain `def` routes: they wait on other programs, so they run in the thread pool.
+
+def live_ops(request: Request) -> None:
+    if not _live_limiter.allow(_client(request)):
+        raise HTTPException(429, "Slow down: too many live cluster operations in a minute")
+
+
+@app.get("/api/live", dependencies=[Depends(guard)])
+def live_status():
+    return live.status()
+
+
+@app.post("/api/live/cluster", dependencies=[Depends(guard), Depends(live_ops)], status_code=202)
+def live_cluster(body: ClusterIn):
+    if not body.confirm:
+        raise HTTPException(422, "Set confirm to true to create or delete the live cluster")
+    try:
+        return live.start(body.action)
+    except live.LiveError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+
+
+@app.post("/api/scenarios/{sid}/live", dependencies=[Depends(guard), Depends(live_ops)])
+def live_verify(sid: str, body: ManifestIn):
+    doc = _scenario(sid)
+    try:
+        return live.verify(sid, doc, body.manifest)
+    except manifests.ManifestError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except live.LiveError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
 
 
 @app.post("/api/reset", dependencies=[Depends(guard)])
