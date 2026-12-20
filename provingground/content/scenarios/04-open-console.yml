@@ -302,3 +302,17 @@ debrief: |
   - The built-in view role deliberately leaves out Secrets. cluster-admin for a viewer is never the right size.
   - After an incident like this, removing the entry point is not enough. Look for what was created through it: service accounts, bindings, pods, tokens.
   - Default-deny NetworkPolicies turn "reachable unless blocked" into "blocked unless allowed".
+replay:
+  intro: The console skips login, so anyone who reaches it acts with the console's own service account.
+  identity: {namespace: tools, name: cluster-console}
+  steps:
+    - {id: view-pods, role: legit, title: List pods in another namespace (what a console is for), verb: list, resource: pods, namespace: shop}
+    - {id: system-secrets, role: attack, title: List Secrets in kube-system, verb: list, resource: secrets, namespace: kube-system}
+    - id: grant-admin
+      role: attack
+      title: Create a cluster-wide administrator binding
+      verb: create
+      resource: clusterrolebindings
+      group: rbac.authorization.k8s.io
+      namespace: null
+      object: {apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRoleBinding, metadata: {name: replay-probe}, subjects: [{kind: ServiceAccount, name: cluster-console, namespace: tools}], roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin}}

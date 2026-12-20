@@ -103,6 +103,9 @@ def scenario_view(doc: dict, solved: set[str]) -> dict:
                        for c in fix["checks"]],
         },
         "solved": sorted(solved),
+        # Whether live mode can replay this scenario's attack. The steps themselves
+        # are shown only when it runs.
+        "replay": {"intro": doc["replay"].get("intro", "")} if doc.get("replay") else None,
     }
     if "recon" in solved:
         view["recon"]["answers"] = {q["id"]: {"answer": q["answer"], "explain": q.get("explain", "")}

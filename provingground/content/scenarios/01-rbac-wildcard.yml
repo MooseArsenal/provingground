@@ -306,3 +306,24 @@ debrief: |
   - Name the group, resource and verbs. A wildcard in any of the three is a finding.
   - "kubectl auth can-i --list --as=system:serviceaccount:shop:storefront" shows what a token is worth in a real cluster.
   - Detection keyed on "this identity doing something it never does" survives better than detection keyed on a specific tool.
+replay:
+  intro: The attacker has the storefront's service account token, read from inside the pod.
+  identity: {namespace: shop, name: storefront}
+  steps:
+    - {id: read-settings, role: legit, title: Read the storefront's own settings (what the app really does), verb: get, resource: configmaps, name: storefront-settings, namespace: shop}
+    - {id: dump-secrets, role: attack, title: List every Secret in every namespace, verb: list, resource: secrets, namespace: null}
+    - id: start-pod
+      role: attack
+      title: Start a pod of the attacker's choosing
+      verb: create
+      resource: pods
+      namespace: shop
+      object: {apiVersion: v1, kind: Pod, metadata: {name: replay-probe, namespace: shop}, spec: {containers: [{name: probe, image: "registry.example.net/replay/none:0"}]}}
+    - id: grant-admin
+      role: attack
+      title: Bind cluster-admin to the stolen account
+      verb: create
+      resource: rolebindings
+      group: rbac.authorization.k8s.io
+      namespace: shop
+      object: {apiVersion: rbac.authorization.k8s.io/v1, kind: RoleBinding, metadata: {name: replay-probe, namespace: shop}, subjects: [{kind: ServiceAccount, name: storefront, namespace: shop}], roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin}}

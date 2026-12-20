@@ -282,3 +282,24 @@ debrief: |
   - When a tool needs to know whether someone is allowed to do something, the answer is a SubjectAccessReview. It asks; it does not act.
   - The audit log records both identities. An impersonatedUser block on a request from a service account is rare enough to alert on everywhere.
   - Search for these verbs across every Role and ClusterRole. A single grep for "impersonate" is one of the cheapest cluster reviews there is.
+replay:
+  intro: The attacker has the helpdesk bot's token and adds impersonation headers to each request.
+  identity: {namespace: support, name: helpdesk-bot}
+  steps:
+    - {id: list-pods, role: legit, title: List pods across the cluster (the bot's ordinary work), verb: list, resource: pods, namespace: null}
+    - id: masters-secrets
+      role: attack
+      title: "List every Secret while claiming to be in system:masters"
+      verb: list
+      resource: secrets
+      namespace: null
+      impersonate: {user: admin, groups: ["system:masters", "system:authenticated"]}
+    - id: masters-bind
+      role: attack
+      title: "Create a cluster-wide administrator binding as system:masters"
+      verb: create
+      resource: clusterrolebindings
+      group: rbac.authorization.k8s.io
+      namespace: null
+      impersonate: {user: admin, groups: ["system:masters", "system:authenticated"]}
+      object: {apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRoleBinding, metadata: {name: replay-probe}, subjects: [{kind: ServiceAccount, name: helpdesk-bot, namespace: support}], roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin}}

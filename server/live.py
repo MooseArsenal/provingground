@@ -19,6 +19,10 @@ The rules it keeps:
     the API server and its admission checks for a verdict and creates nothing.
   * Learner objects are confined to the scenario's own namespaces and may not
     touch built-in cluster roles.
+  * The attack replay sends only requests written in the scenario file, as a
+    service account of the scenario, with a token that lasts ten minutes. It
+    reads, and it dry-runs anything that would write. It checks who it is
+    before it sends anything, and never uses the administrator's credentials.
 """
 from __future__ import annotations
 
@@ -320,6 +324,42 @@ def _can_i(check: dict) -> tuple[str | None, str]:
     return None, _clip(err) or f"kubectl exited with {rc}"
 
 
+def _deploy(sid: str, namespaces: list[str], apply: list[dict], dry: list[dict]) -> tuple[list[str], list[str]]:
+    """Reset the scenario's corner of the cluster and put these objects in it."""
+    errors: list[str] = []
+    # 1. clear what the last run of this scenario left behind
+    if namespaces:
+        rc, _, err = _kubectl(["delete", "namespace", *namespaces, "--ignore-not-found",
+                               "--wait=true", "--timeout=120s"], timeout=150)
+        if rc != 0:
+            raise LiveError("Could not reset the scenario's namespaces: " + _clip(err))
+    _kubectl(["delete", "clusterrolebinding,clusterrole", "--selector", f"{LABEL}={sid}",
+              "--ignore-not-found"], timeout=60)
+    # 2. namespaces, labelled so admission reports what the restricted profile would flag
+    ns_objs = [{"apiVersion": "v1", "kind": "Namespace",
+                "metadata": {"name": ns, "labels": {LABEL: sid, "pod-security.kubernetes.io/warn": "restricted"}}}
+               for ns in namespaces]
+    rc, _, err = _kubectl(["apply", "-f", "-"], _as_list(ns_objs), timeout=60)
+    if rc != 0:
+        raise LiveError("Could not create the scenario's namespaces: " + _clip(err))
+    # 3. passive objects for real
+    if apply:
+        rc, _, err = _kubectl(["apply", "-f", "-"], _as_list(apply), timeout=90)
+        if rc != 0:
+            errors.append("The API server rejected part of the manifest: " + _clip(err))
+    # 4. workloads as a server-side dry run: validated and admitted, never created
+    pod_security: list[str] = []
+    if dry:
+        rc, _, err = _kubectl(["apply", "--dry-run=server", "-f", "-"], _as_list(dry), timeout=90)
+        for line in err.splitlines():
+            if line.startswith("Warning:"):
+                pod_security.append(_clip(line[len("Warning:"):]))
+        if rc != 0:
+            rest = " ".join(l for l in err.splitlines() if not l.startswith("Warning:"))
+            errors.append("The API server would not accept a workload: " + _clip(rest))
+    return errors, pod_security
+
+
 def verify(sid: str, doc: dict, text: str) -> dict:
     """Apply a learner's fix to the live cluster and ask the API server about it."""
     _require_enabled()
@@ -330,37 +370,7 @@ def verify(sid: str, doc: dict, text: str) -> dict:
         raise LiveError("The live cluster is busy. Wait for the current step to finish.")
     try:
         _require_local_cluster()
-        errors: list[str] = []
-        # 1. clear what the last run of this scenario left behind
-        if namespaces:
-            rc, _, err = _kubectl(["delete", "namespace", *namespaces, "--ignore-not-found",
-                                   "--wait=true", "--timeout=120s"], timeout=150)
-            if rc != 0:
-                raise LiveError("Could not reset the scenario's namespaces: " + _clip(err))
-        _kubectl(["delete", "clusterrolebinding,clusterrole", "--selector", f"{LABEL}={sid}",
-                  "--ignore-not-found"], timeout=60)
-        # 2. namespaces, labelled so admission reports what the restricted profile would flag
-        ns_objs = [{"apiVersion": "v1", "kind": "Namespace",
-                    "metadata": {"name": ns, "labels": {LABEL: sid, "pod-security.kubernetes.io/warn": "restricted"}}}
-                   for ns in namespaces]
-        rc, _, err = _kubectl(["apply", "-f", "-"], _as_list(ns_objs), timeout=60)
-        if rc != 0:
-            raise LiveError("Could not create the scenario's namespaces: " + _clip(err))
-        # 3. passive objects for real
-        if apply:
-            rc, _, err = _kubectl(["apply", "-f", "-"], _as_list(apply), timeout=90)
-            if rc != 0:
-                errors.append("The API server rejected part of the manifest: " + _clip(err))
-        # 4. workloads as a server-side dry run: validated and admitted, never created
-        pod_security: list[str] = []
-        if dry:
-            rc, _, err = _kubectl(["apply", "--dry-run=server", "-f", "-"], _as_list(dry), timeout=90)
-            for line in err.splitlines():
-                if line.startswith("Warning:"):
-                    pod_security.append(_clip(line[len("Warning:"):]))
-            if rc != 0:
-                rest = " ".join(l for l in err.splitlines() if not l.startswith("Warning:"))
-                errors.append("The API server would not accept a workload: " + _clip(rest))
+        errors, pod_security = _deploy(sid, namespaces, apply, dry)
         # 5. ask the API server the scenario's RBAC questions
         checks = []
         for check in doc["fix"]["checks"]:
@@ -377,3 +387,176 @@ def verify(sid: str, doc: dict, text: str) -> dict:
                 "namespaces": namespaces}
     finally:
         _lock.release()
+
+
+# ── replaying the attack ─────────────────────────────────────────
+#
+# A scenario may ship a `replay`: the requests its attacker makes with a
+# stolen service account token. Live mode mints a real, short-lived token for
+# that account and sends those requests to the API server, once against the
+# scenario as shipped and once against the learner's fix.
+#
+# The requests come from the scenario file, never from the learner. Reads are
+# sent as they are; anything that would change the cluster is sent as a
+# server-side dry run, which is still authorised (or refused) for real.
+
+REPLAY_VERBS = ("get", "list", "create")
+_TOKEN_SECONDS = 600                     # the shortest lifetime the API server accepts
+
+
+def replay_spec(doc: dict) -> dict | None:
+    """The scenario's replay, checked. None when it has none."""
+    spec = doc.get("replay")
+    if spec is None:
+        return None
+    ident = spec.get("identity") if isinstance(spec, dict) else None
+    if not (isinstance(ident, dict) and _NS.match(str(ident.get("namespace", "")))
+            and _NS.match(str(ident.get("name", "")))):
+        raise LiveError("This scenario's replay does not name a service account", 500)
+    steps = spec.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise LiveError("This scenario's replay has no steps", 500)
+    for step in steps:
+        ok = (isinstance(step, dict) and step.get("role") in ("attack", "legit")
+              and step.get("verb") in REPLAY_VERBS and _WORD.match(str(step.get("resource", "")))
+              and isinstance(step.get("id"), str) and isinstance(step.get("title"), str)
+              and (step.get("namespace") is None or _NS.match(str(step["namespace"])))
+              and (step.get("name") is None or _NAME.match(str(step["name"])))
+              and (not step.get("group") or _WORD.match(str(step["group"])))
+              and (step["verb"] != "create" or isinstance(step.get("object"), dict)))
+        imp = step.get("impersonate") if isinstance(step, dict) else None
+        if imp is not None:
+            ok = ok and isinstance(imp, dict) and _SUBJECT.match(str(imp.get("user", ""))) is not None \
+                and all(_SUBJECT.match(str(g)) for g in imp.get("groups") or [])
+        if not ok:
+            raise LiveError("This scenario's replay has a step live mode will not run", 500)
+    return spec
+
+
+def _replay_kubeconfig() -> Path:
+    return kubeconfig_path().with_name("replay-kubeconfig")
+
+
+def _write_attacker_kubeconfig(token: str) -> None:
+    """A kubeconfig that holds only the stolen token: no client certificate.
+
+    kubectl prefers a client certificate over --token when a kubeconfig has
+    both, which would quietly run the replay as the cluster administrator.
+    """
+    admin = yaml.safe_load(kubeconfig_path().read_text(encoding="utf-8"))
+    cluster = admin["clusters"][0]["cluster"]
+    doc = {"apiVersion": "v1", "kind": "Config", "current-context": "replay",
+           "clusters": [{"name": "replay", "cluster": {
+               "server": cluster["server"],
+               "certificate-authority-data": cluster.get("certificate-authority-data", "")}}],
+           "users": [{"name": "replay", "user": {"token": token}}],
+           "contexts": [{"name": "replay", "context": {"cluster": "replay", "user": "replay"}}]}
+    path = _replay_kubeconfig()
+    path.unlink(missing_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+
+
+def _as_attacker(args: list[str], stdin: str | None = None) -> tuple[int, str, str]:
+    return _run("kubectl", ["--kubeconfig", str(_replay_kubeconfig()), "--context", "replay",
+                            "--request-timeout=20s", *args], stdin, 40)
+
+
+def _replay_step(step: dict) -> dict:
+    target = step["resource"] + (f".{step['group']}" if step.get("group") else "")
+    scope = ["--namespace", step["namespace"]] if step.get("namespace") else []
+    if step["verb"] == "create":
+        # --validate=false: kubectl otherwise fetches the API schema first, and when that
+        # fetch is refused it gives up without ever sending the request we want judged.
+        # The API server still validates the object as part of the dry run.
+        args, stdin = ["create", "--dry-run=server", "--validate=false", "-o", "name", "-f", "-",
+                       *scope], json.dumps(step["object"])
+    else:
+        args, stdin = ["get", target, *([step["name"]] if step.get("name") else []), "-o", "name",
+                       *(scope or ([] if step.get("name") else ["--all-namespaces"]))], None
+    imp = step.get("impersonate")
+    if imp:
+        args += ["--as", imp["user"]]
+        for group in imp.get("groups") or []:
+            args += ["--as-group", group]
+    rc, out, err = _as_attacker(args, stdin)
+    low = err.lower()
+    if rc == 0:
+        found = len([l for l in out.splitlines() if l.strip()])
+        detail = ("The API server accepted it (dry run: nothing was created)" if step["verb"] == "create"
+                  else f"The API server answered with {found} object{'' if found == 1 else 's'}")
+        return {"outcome": "allowed", "detail": detail}
+    if "forbidden" in low:
+        return {"outcome": "denied", "detail": "The API server refused: Forbidden"}
+    if "notfound" in low or "not found" in low:
+        return {"outcome": "allowed", "detail": "Authorised, though there is no such object to return"}
+    return {"outcome": "error", "detail": _clip(err) or f"kubectl exited with {rc}"}
+
+
+def _replay_once(spec: dict) -> dict:
+    """Mint a token for the scenario's service account and make the attacker's requests."""
+    ident = spec["identity"]
+    who = f"system:serviceaccount:{ident['namespace']}:{ident['name']}"
+    rc, token, err = _kubectl(["create", "token", ident["name"], "--namespace", ident["namespace"],
+                               f"--duration={_TOKEN_SECONDS}s"], timeout=30)
+    token = token.strip()
+    if rc != 0 or not token:
+        gone = "not found" in err.lower() or "notfound" in err.lower()
+        note = ("The service account no longer exists, so there is no token to steal" if gone
+                else "Could not get a token for the service account: " + _clip(err))
+        return {"token": False, "note": note, "missing": gone, "steps": {}}
+    try:
+        _write_attacker_kubeconfig(token)
+        rc, out, err = _as_attacker(["auth", "whoami", "-o", "jsonpath={.status.userInfo.username}"])
+        if rc != 0 or out.strip() != who:
+            # Never report an attack as succeeding unless it ran as the stolen identity.
+            raise LiveError("The replay could not confirm it was running as the service account, so it "
+                            "was stopped: " + (_clip(err) or _clip(out) or "no answer"))
+        return {"token": True, "note": "", "missing": False,
+                "steps": {step["id"]: _replay_step(step) for step in spec["steps"]}}
+    finally:
+        _replay_kubeconfig().unlink(missing_ok=True)
+
+
+def replay(sid: str, doc: dict, text: str) -> dict:
+    """Replay the scenario's attack against the shipped manifest, then against the learner's fix."""
+    _require_enabled()
+    spec = replay_spec(doc)
+    if spec is None:
+        raise LiveError("This scenario has no attack that can be replayed on a live cluster.", 404)
+    namespaces = scenario_namespaces(doc)
+    allowed_ns = set(namespaces)
+    fixed = _prepare(manifests.load(text), sid, allowed_ns)             # ManifestError on bad input
+    shipped = _prepare(manifests.load(doc["manifest"]), sid, allowed_ns)
+    if not _lock.acquire(blocking=False):
+        raise LiveError("The live cluster is busy. Wait for the current step to finish.")
+    try:
+        _require_local_cluster()
+        _deploy(sid, namespaces, shipped[0], shipped[1])
+        before = _replay_once(spec)
+        errors, _ = _deploy(sid, namespaces, fixed[0], fixed[1])
+        after = _replay_once(spec)
+    finally:
+        _lock.release()
+
+    def outcome(run: dict, step: dict) -> dict:
+        if not run["token"]:
+            if run["missing"]:
+                return {"outcome": "denied" if step["role"] == "attack" else "error", "detail": run["note"]}
+            return {"outcome": "error", "detail": run["note"]}
+        return run["steps"][step["id"]]
+
+    steps = []
+    for step in spec["steps"]:
+        b, a = outcome(before, step), outcome(after, step)
+        want = "denied" if step["role"] == "attack" else "allowed"
+        steps.append({"id": step["id"], "title": step["title"], "role": step["role"],
+                      "before": b["outcome"], "before_detail": b["detail"],
+                      "after": a["outcome"], "after_detail": a["detail"], "good": a["outcome"] == want})
+    ident = spec["identity"]
+    return {"ok": not errors and all(s["good"] for s in steps),
+            "identity": f"system:serviceaccount:{ident['namespace']}:{ident['name']}",
+            "intro": spec.get("intro", ""), "steps": steps, "errors": errors,
+            # If the attack did not work against the shipped manifest, the replay proves nothing.
+            "attack_worked_before": all(s["before"] == "allowed" for s in steps if s["role"] == "attack")}

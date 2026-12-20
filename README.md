@@ -109,6 +109,26 @@ The Fix tab of every scenario then shows a **Live cluster** panel:
 2. **Verify on the cluster** resets the scenario's namespaces, applies your manifest, and runs `kubectl auth can-i` for each of the scenario's access checks, impersonating the service account in question. You see the API server's own yes or no next to what the scenario expects.
 3. **Delete cluster** removes it.
 
+### Replaying the attack
+
+Five scenarios turn on a stolen service account token: the over-trusted
+service account, credentials in plain sight, the open door, borrowed identity
+and the helpdesk bot. On those, the panel also has **Replay the attack**.
+
+It applies the scenario as shipped, asks the cluster for a real token for the
+scenario's service account, and sends the attacker's requests to the API
+server with it. Then it applies your fix and sends the same requests again.
+You see each step twice: what the original manifest allowed, and what yours
+does. A fix passes when every attack step is refused and the steps the
+application needs still succeed.
+
+- The requests are written in the scenario file. Nothing you type is sent as a command.
+- Reads are sent as they are. Anything that would change the cluster (starting a pod, creating a binding) is sent as a server-side dry run, which the API server still authorises or refuses for real.
+- The token lasts ten minutes, is kept in a file of its own with no administrator credentials beside it, and is deleted when the replay ends. Before sending anything, the replay asks the API server who it is and stops unless the answer is the scenario's service account.
+
+The other five scenarios are about what a running pod can do to its node or
+its network, and cannot be replayed without running a workload.
+
 What live mode does and does not do:
 
 - **Nothing from your manifest ever runs.** RBAC objects, ConfigMaps, Secrets, Services and NetworkPolicies are applied. Anything that would start a pod (Deployment, DaemonSet, Pod, Job and so on) is sent as a server-side dry run: the API server validates and admits it, and nothing is created. The scenario images are fictional and would not pull anyway.
@@ -124,7 +144,7 @@ What live mode does and does not do:
 - The RBAC evaluator covers Roles, ClusterRoles and their bindings. It models four built-in ClusterRoles approximately (`cluster-admin`, `admin`, `edit`, `view`) and ignores aggregation.
 - The NetworkPolicy evaluator covers pod, namespace and ipBlock peers, ports and port ranges. It cannot resolve named ports, and it assumes a network plugin that enforces policy.
 - Live mode checks that the API server accepts NetworkPolicy objects but does not test connectivity; the network answers come from the offline evaluator.
-- Live mode verifies access control and admission, not exploitation: no workload runs, so it cannot show an attack succeeding or failing end to end.
+- The attack replay covers attacks made through the Kubernetes API with a stolen token. No workload runs in live mode, so node escapes and network attacks are not replayed.
 
 ## Adding content
 
