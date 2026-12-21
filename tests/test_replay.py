@@ -228,7 +228,7 @@ def test_route_and_refusals(client, cluster, monkeypatch):
 
 def test_the_page_learns_a_replay_exists_but_not_its_steps(client):
     view = client.get("/api/scenarios/rbac-wildcard").json()
-    assert set(view["replay"]) == {"intro"}
+    assert set(view["replay"]) == {"intro", "audit"}
     assert client.get("/api/scenarios/flat-network").json()["replay"] is None
     assert "replay-probe" not in json.dumps(view)
 

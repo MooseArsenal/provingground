@@ -29,6 +29,8 @@ class FakeCluster:
         self.calls.append((list(args), stdin))
         tool, rest = args[0], args[1:]
         if tool == "docker":
+            if rest[0] == "exec":
+                return 1, "", "no audit log in this simulation"
             return 0, (self.cgroup if "{{.CgroupVersion}}" in rest else "27.0.0") + "\n", ""
         if tool == "kind":
             if rest[:2] == ["get", "clusters"]:
@@ -241,7 +243,8 @@ def test_programs_start_without_a_shell(monkeypatch):
 
 def test_cgroup_v1_hosts_get_a_kubelet_patch(cluster):
     live.start("create", background=False)
-    assert "--config" not in next(c[0] for c in cluster.calls if c[0][:2] == ["kind", "create"])
+    args = next(c[0] for c in cluster.calls if c[0][:2] == ["kind", "create"])
+    assert "failCgroupV1" not in open(args[args.index("--config") + 1], encoding="utf-8").read()
     live.start("delete", background=False)
     cluster.calls.clear()
     cluster.cgroup = "1"

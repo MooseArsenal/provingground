@@ -19,6 +19,8 @@ The rules it keeps:
     the API server and its admission checks for a verdict and creates nothing.
   * Learner objects are confined to the scenario's own namespaces and may not
     touch built-in cluster roles.
+  * The audit log is read from the cluster's own node container with a fixed
+    `docker exec`. It holds request metadata only.
   * The attack replay sends only requests written in the scenario file, as a
     service account of the scenario, with a token that lasts ten minutes. It
     reads, and it dry-runs anything that would write. It checks who it is
@@ -39,7 +41,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from provingground import manifests
+from provingground import detect, manifests
 
 CLUSTER = "provingground"
 CONTEXT = f"kind-{CLUSTER}"
@@ -167,15 +169,56 @@ _status_cache: tuple[float, dict] | None = None
 
 # Recent Kubernetes refuses to start on cgroup v1 unless told otherwise, and
 # Docker Desktop on some WSL 2 kernels still runs cgroup v1.
-_CGROUP_V1_CONFIG = """kind: Cluster
-apiVersion: kind.x-k8s.io/v1alpha4
-nodes:
-  - role: control-plane
-    kubeadmConfigPatches:
-      - |
-        kind: KubeletConfiguration
-        failCgroupV1: false
+_CGROUP_V1_PATCH = "kind: KubeletConfiguration\nfailCgroupV1: false\n"
+
+# The cluster keeps an API-server audit log, so a detection rule can be tried
+# against the requests a replayed attack really made. Metadata only: who did
+# what to which object, never request or response bodies.
+NODE = f"{CLUSTER}-control-plane"
+_AUDIT_DIR = "/etc/kubernetes/audit"
+_AUDIT_LOG = "/var/log/kubernetes/audit/audit.log"
+_AUDIT_POLICY = """apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: ["RequestReceived"]
+rules:
+  - level: None
+    nonResourceURLs: ["/healthz*", "/livez*", "/readyz*", "/metrics", "/version"]
+  - level: None
+    verbs: ["watch"]
+  - level: None
+    resources:
+      - group: coordination.k8s.io
+        resources: ["leases"]
+  - level: Metadata
 """
+_AUDIT_PATCH = f"""kind: ClusterConfiguration
+apiServer:
+  extraArgs:
+    audit-policy-file: {_AUDIT_DIR}/policy.yaml
+    audit-log-path: {_AUDIT_LOG}
+    audit-log-maxsize: "50"
+    audit-log-maxbackup: "1"
+  extraVolumes:
+    - name: audit-policy
+      hostPath: {_AUDIT_DIR}
+      mountPath: {_AUDIT_DIR}
+      readOnly: true
+      pathType: DirectoryOrCreate
+    - name: audit-logs
+      hostPath: /var/log/kubernetes/audit
+      mountPath: /var/log/kubernetes/audit
+      readOnly: false
+      pathType: DirectoryOrCreate
+"""
+
+
+def _kind_config(policy: Path, cgroup_v1: bool) -> str:
+    node = {"role": "control-plane",
+            "extraMounts": [{"hostPath": policy.as_posix(), "containerPath": f"{_AUDIT_DIR}/policy.yaml",
+                             "readOnly": True}],
+            "kubeadmConfigPatches": ([_CGROUP_V1_PATCH] if cgroup_v1 else []) + [_AUDIT_PATCH]}
+    return yaml.safe_dump({"kind": "Cluster", "apiVersion": "kind.x-k8s.io/v1alpha4", "nodes": [node]},
+                          sort_keys=False)
 
 
 def _docker_cgroup_v1() -> bool:
@@ -215,12 +258,12 @@ def _work(action: str) -> None:
         path = kubeconfig_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         if action == "create":
-            args = ["create", "cluster", "--name", CLUSTER, "--kubeconfig", str(path), "--wait", "120s"]
-            if _docker_cgroup_v1():
-                config = path.with_name("kind-config.yaml")
-                config.write_text(_CGROUP_V1_CONFIG, encoding="utf-8")
-                args += ["--config", str(config)]
-            rc, _, err = _run("kind", args, timeout=900)
+            policy = path.with_name("audit-policy.yaml")
+            policy.write_text(_AUDIT_POLICY, encoding="utf-8")
+            config = path.with_name("kind-config.yaml")
+            config.write_text(_kind_config(policy, _docker_cgroup_v1()), encoding="utf-8")
+            rc, _, err = _run("kind", ["create", "cluster", "--name", CLUSTER, "--kubeconfig", str(path),
+                                       "--config", str(config), "--wait", "120s"], timeout=900)
         else:
             rc, _, err = _run("kind", ["delete", "cluster", "--name", CLUSTER, "--kubeconfig", str(path)],
                               timeout=180)
@@ -560,3 +603,129 @@ def replay(sid: str, doc: dict, text: str) -> dict:
             "intro": spec.get("intro", ""), "steps": steps, "errors": errors,
             # If the attack did not work against the shipped manifest, the replay proves nothing.
             "attack_worked_before": all(s["before"] == "allowed" for s in steps if s["role"] == "attack")}
+
+
+# ── a rule against the real audit log ────────────────────────────
+#
+# The replayed attack leaves real events in the API server's audit log. A
+# learner's rule is run over them: the attack's requests, the application's
+# ordinary requests, and whatever else the cluster did in the meantime.
+
+_MAX_AUDIT_EVENTS = 6000
+_EVENT_KEYS = ("verb", "user", "impersonatedUser", "userAgent", "sourceIPs", "objectRef", "requestURI",
+               "responseStatus", "stage", "requestReceivedTimestamp")
+
+
+def _audit_line_count() -> int:
+    rc, out, _ = _run("docker", ["exec", NODE, "wc", "-l", _AUDIT_LOG], timeout=20)
+    try:
+        return int(out.split()[0]) if rc == 0 else -1
+    except (ValueError, IndexError):
+        return -1
+
+
+def _audit_since(line: int) -> list[dict]:
+    rc, out, err = _run("docker", ["exec", NODE, "tail", "-n", f"+{line + 1}", _AUDIT_LOG], timeout=40)
+    if rc != 0:
+        raise LiveError("Could not read the cluster's audit log: " + _clip(err))
+    events = []
+    for text in out.splitlines()[-_MAX_AUDIT_EVENTS:]:
+        try:
+            event = json.loads(text)
+        except ValueError:
+            continue                                   # a line still being written
+        if isinstance(event, dict) and isinstance(event.get("user"), dict):
+            events.append(event)
+    return events
+
+
+def _step_made(step: dict, event: dict) -> bool:
+    """Is this audit event the request this replay step sends?"""
+    ref = event.get("objectRef") if isinstance(event.get("objectRef"), dict) else {}
+    return (event.get("verb") == step["verb"] and ref.get("resource") == step["resource"]
+            and (ref.get("apiGroup") or "") == (step.get("group") or "")
+            and (not step.get("namespace") or ref.get("namespace") == step["namespace"])
+            and (step["verb"] != "get" or not step.get("name") or ref.get("name") == step["name"])
+            and bool(event.get("impersonatedUser")) == bool(step.get("impersonate")))
+
+
+def _trim(event: dict) -> dict:
+    out = {k: event[k] for k in _EVENT_KEYS if k in event}
+    if isinstance(out.get("user"), dict):
+        out["user"] = {k: v for k, v in out["user"].items() if k in ("username", "groups")}
+    if isinstance(out.get("responseStatus"), dict):
+        out["responseStatus"] = {"code": out["responseStatus"].get("code")}
+    return out
+
+
+def label_events(spec: dict, events: list[dict]) -> tuple[dict[str, list[dict]], list[dict], int]:
+    """Sort audit events into (attack events per step, benign events, ignored count).
+
+    Requests from the stolen account that match an attack step are the attack.
+    Its requests that match a normal-use step are benign, and so is everything
+    every other identity did. The account's remaining requests are the replay
+    tool's own housekeeping (API discovery, the identity check); they are left
+    out, since a rule should be neither required to catch them nor blamed for it.
+    """
+    ident = spec["identity"]
+    who = f"system:serviceaccount:{ident['namespace']}:{ident['name']}"
+    attack: dict[str, list[dict]] = {s["id"]: [] for s in spec["steps"] if s["role"] == "attack"}
+    benign, ignored = [], 0
+    for event in events:
+        if event["user"].get("username") != who:
+            benign.append(event)
+            continue
+        step = next((s for s in spec["steps"] if _step_made(s, event)), None)
+        if step is None:
+            ignored += 1
+        elif step["role"] == "attack":
+            attack[step["id"]].append(event)
+        else:
+            benign.append(event)
+    return attack, benign, ignored
+
+
+def detect_live(sid: str, doc: dict, rule_text: str) -> dict:
+    """Replay the attack on the shipped scenario and run a rule over the audit log it leaves."""
+    _require_enabled()
+    spec = replay_spec(doc)
+    if spec is None:
+        raise LiveError("This scenario has no attack that can be replayed on a live cluster.", 404)
+    rule = detect.parse_rule(rule_text)                 # RuleError on bad input
+    namespaces = scenario_namespaces(doc)
+    shipped = _prepare(manifests.load(doc["manifest"]), sid, set(namespaces))
+    if not _lock.acquire(blocking=False):
+        raise LiveError("The live cluster is busy. Wait for the current step to finish.")
+    try:
+        _require_local_cluster()
+        start_line = _audit_line_count()
+        if start_line < 0:
+            raise LiveError("This cluster has no audit log. Delete the cluster and create it again; "
+                            "clusters made by this version keep one.")
+        _deploy(sid, namespaces, shipped[0], shipped[1])
+        run = _replay_once(spec)
+        if not run["token"]:
+            raise LiveError("The attack could not be replayed: " + run["note"])
+        time.sleep(1.0)                                # let the last events reach the log
+        events = _audit_since(start_line)
+    finally:
+        _lock.release()
+
+    attack, benign, ignored = label_events(spec, events)
+    steps = []
+    for step in spec["steps"]:
+        if step["role"] != "attack":
+            continue
+        made = attack[step["id"]]
+        steps.append({"id": step["id"], "title": step["title"], "recorded": len(made),
+                      "caught": any(rule.matches(e) for e in made),
+                      "example": _trim(made[0]) if made else None})
+    noisy = [e for e in benign if rule.matches(e)]
+    recorded = all(s["recorded"] for s in steps)
+    ident = spec["identity"]
+    return {"ok": recorded and all(s["caught"] for s in steps) and not noisy,
+            "identity": f"system:serviceaccount:{ident['namespace']}:{ident['name']}",
+            "steps": steps, "recorded": recorded,
+            "false_positives": len(noisy), "false_positive_examples": [_trim(e) for e in noisy[:5]],
+            "attack_events": sum(s["recorded"] for s in steps), "benign_events": len(benign),
+            "ignored_events": ignored}

@@ -129,6 +129,25 @@ application needs still succeed.
 The other five scenarios are about what a running pod can do to its node or
 its network, and cannot be replayed without running a workload.
 
+### Testing a rule on the real audit log
+
+The live cluster keeps an API-server audit log. On the same five scenarios,
+the Detect tab gains **Try it on a real attack** while the cluster is up. It
+replays the attack against the scenario as shipped, reads the audit events
+the API server wrote, and runs your rule over them.
+
+- The attacker's requests must each fire the rule.
+- Everything else in the log must not: the application's own requests, and the hundred or so events a real control plane produces in a few seconds.
+- The replay tool's own housekeeping as the stolen account (API discovery, the identity check) is left out of the verdict.
+
+You see the real event for each attack step and up to five real events your
+rule fired on by mistake.
+
+The log records metadata only: who did what to which object, never request or
+response bodies, so no Secret values are in it. It lives inside the cluster's
+node container and goes when the cluster is deleted. A cluster created by an
+earlier version has no audit log; delete it and create it again.
+
 What live mode does and does not do:
 
 - **Nothing from your manifest ever runs.** RBAC objects, ConfigMaps, Secrets, Services and NetworkPolicies are applied. Anything that would start a pod (Deployment, DaemonSet, Pod, Job and so on) is sent as a server-side dry run: the API server validates and admits it, and nothing is created. The scenario images are fictional and would not pull anyway.
@@ -144,6 +163,7 @@ What live mode does and does not do:
 - The RBAC evaluator covers Roles, ClusterRoles and their bindings. It models four built-in ClusterRoles approximately (`cluster-admin`, `admin`, `edit`, `view`) and ignores aggregation.
 - The NetworkPolicy evaluator covers pod, namespace and ipBlock peers, ports and port ranges. It cannot resolve named ports, and it assumes a network plugin that enforces policy.
 - Live mode checks that the API server accepts NetworkPolicy objects but does not test connectivity; the network answers come from the offline evaluator.
+- A rule that passes on the real audit log has only been tested on what a quiet lab cluster did in a few seconds. The sample events include cases it never sees (an engineer legitimately impersonating a user, for one), so the live result does not replace them or score.
 - The attack replay covers attacks made through the Kubernetes API with a stolen token. No workload runs in live mode, so node escapes and network attacks are not replayed.
 
 ## Adding content
