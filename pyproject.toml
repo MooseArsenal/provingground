@@ -12,7 +12,7 @@ license = { text = "MIT" }
 authors = [{ name = "MooseArsenal / Proving Ground" }]
 keywords = ["kubernetes", "cloud-security", "iam", "rbac", "training", "mitre-attack"]
 dependencies = [
-    "fastapi>=0.115",
+    "fastapi>=0.162.5",
     "uvicorn[standard]>=0.29",
     "pyyaml>=6.0.2",
 ]
