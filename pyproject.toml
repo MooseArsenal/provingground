@@ -14,7 +14,7 @@ keywords = ["kubernetes", "cloud-security", "iam", "rbac", "training", "mitre-at
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.29",
-    "pyyaml>=6.0.2",
+    "pyyaml>=6.0.5",
 ]
 
 [project.optional-dependencies]
