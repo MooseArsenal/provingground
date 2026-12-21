@@ -343,6 +343,17 @@ def live_replay(sid: str, body: ManifestIn):
         raise HTTPException(exc.status, str(exc)) from None
 
 
+@app.post("/api/scenarios/{sid}/live/detect", dependencies=[Depends(guard), Depends(live_ops)])
+def live_detect(sid: str, body: RuleIn):
+    doc = _scenario(sid)
+    try:
+        return live.detect_live(sid, doc, body.rule)
+    except detect.RuleError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except live.LiveError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+
+
 @app.post("/api/reset", dependencies=[Depends(guard)])
 async def reset(body: ResetIn):
     if not body.confirm:

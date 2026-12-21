@@ -295,11 +295,41 @@
             }
           }).catch(function (e) { clear(out).appendChild(notice('error', e.message)); });
         });
+        var liveOut = el('div'), liveBtn = null;
+        if (s.replay && s.replay.audit) {
+          liveBtn = el('button', { class: 'btn', type: 'button', text: 'Try it on a real attack' });
+          liveBtn.hidden = true;   // shown only when live mode is on and its cluster is up
+          api('GET', '/api/live').then(function (st) { liveBtn.hidden = !(st.enabled && st.cluster); }).catch(function () {});
+          liveBtn.addEventListener('click', function () {
+            clear(liveOut).appendChild(el('p', { class: 'small muted', text: 'Replaying the attack on the live cluster and reading its audit log… about 15 seconds.' }));
+            busy(liveBtn, api('POST', '/api/scenarios/' + id + '/live/detect', { rule: ta.value })).then(function (r) {
+              var caught = r.steps.filter(function (x) { return x.caught; }).length;
+              clear(liveOut).appendChild(notice(r.ok ? 'ok' : 'warn', r.ok
+                ? 'On the real audit log your rule caught every step of the attack and stayed quiet for everything else.'
+                : 'On the real audit log your rule caught ' + caught + ' of ' + r.steps.length + ' attack steps, with ' + r.false_positives + ' false positive(s).'));
+              liveOut.appendChild(el('p', { class: 'small muted', text: 'The attack was replayed as ' + r.identity + '. The API server recorded ' + r.attack_events + ' attack event(s) and ' + r.benign_events + ' other event(s) from the cluster\'s own activity. A lab cluster is quieter than production, so the sample events on this page include cases this log never saw: passing here does not replace them, and does not change your score.' }));
+              r.steps.forEach(function (st) {
+                var cls = !st.recorded ? 'miss' : (st.caught ? 'hit' : 'miss');
+                var word = !st.recorded ? 'not recorded' : (st.caught ? 'fired (correct)' : 'missed');
+                liveOut.appendChild(el('details', { class: 'event ' + cls }, [
+                  el('summary', {}, [el('span', { class: 'tag attack', text: 'attack' }), el('span', { text: st.title }), el('span', { class: 'spacer' }), el('span', { class: 'small muted res', text: word })]),
+                  el('pre', { text: st.example ? JSON.stringify(st.example, null, 2) : 'The audit log has no event for this step.' })
+                ]));
+              });
+              r.false_positive_examples.forEach(function (ev) {
+                liveOut.appendChild(el('details', { class: 'event noise' }, [
+                  el('summary', {}, [el('span', { class: 'tag benign', text: 'benign' }), el('span', { text: (ev.user && ev.user.username || 'someone') + ': ' + ev.verb + ' ' + ((ev.objectRef && ev.objectRef.resource) || ev.requestURI || '') }), el('span', { class: 'spacer' }), el('span', { class: 'small muted res', text: 'false positive' })]),
+                  el('pre', { text: JSON.stringify(ev, null, 2) })
+                ]));
+              });
+            }).catch(function (e) { clear(liveOut).appendChild(notice('error', e.message)); });
+          });
+        }
         return el('div', { class: 'two' }, [
           el('div', { class: 'panel stack' }, [
             el('h2', { text: 'Write the detection' }), el('p', { class: 'prose muted', text: d.intro }),
             el('p', { class: 'small muted', text: 'Sigma-style: selections of field: value, the modifiers |contains |startswith |endswith |all |exists, and a condition with and / or / not / "1 of name*". Dotted names reach into nested fields.' }),
-            ta, el('div', { class: 'row' }, [btn]), out,
+            ta, el('div', { class: 'row' }, [btn, liveBtn]), out, liveOut,
             hintBox(d.hints || [], d.hint_count, function () { return api('POST', '/api/scenarios/' + id + '/hint', { stage: 'detect' }); }),
             d.reference ? el('details', { class: 'policy' }, [el('summary', { text: 'Reference rule' }), el('pre', { text: d.reference })]) : null
           ]),
