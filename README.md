@@ -56,7 +56,7 @@ Part of the MooseArsenal suite; it shares the suite's theme and conventions.
 
 ## Run it
 
-Requires Python 3.10 or newer.
+Requires Python 3.11 or newer.
 
 ```bash
 python -m venv .venv
@@ -177,6 +177,17 @@ and not solved by its starter rule or by deleting the workload.
 .venv/Scripts/python -m pip install -e ".[dev]"
 .venv/Scripts/python -m pytest
 ```
+
+CI installs the exact versions in `requirements.lock.txt` and checks every
+download against its recorded hash. To get the same set locally:
+
+```bash
+python -m pip install --require-hashes -r requirements.lock.txt
+python -m pip install --no-deps -e .
+```
+
+The header of that file says how to regenerate it after changing
+`pyproject.toml`.
 
 ## Licence
 
