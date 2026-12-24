@@ -205,7 +205,12 @@
       }
       function show(key) {
         Object.keys(buttons).forEach(function (k) { buttons[k].setAttribute('aria-selected', k === key ? 'true' : 'false'); });
-        clear(body).appendChild(({ briefing: tabBriefing, recon: tabRecon, detect: tabDetect, fix: tabFix, debrief: tabDebrief })[key]());
+        // The key can come from the address bar, so it is compared with the
+        // known tabs rather than used to look a function up.
+        var draw = key === 'recon' ? tabRecon : key === 'detect' ? tabDetect
+          : key === 'fix' ? tabFix : key === 'debrief' ? tabDebrief : tabBriefing;
+        if (draw === tabBriefing) key = 'briefing';
+        clear(body).appendChild(draw());
         history.replaceState(null, '', '#/scenario/' + id + '/' + key);
       }
       names.forEach(function (n) {
