@@ -7,7 +7,7 @@ name = "provingground"
 version = "0.1.0"
 description = "A local cloud and Kubernetes security range: read the misconfiguration, detect its abuse, fix it. Includes an offline IAM and RBAC trainer."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "MooseArsenal / Proving Ground" }]
 keywords = ["kubernetes", "cloud-security", "iam", "rbac", "training", "mitre-attack"]
@@ -18,7 +18,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "httpx>=0.27"]
+# setuptools is here so the locked install can build this package without
+# fetching an unpinned build tool.
+dev = ["pytest>=8.0", "httpx>=0.27", "setuptools>=77"]
 
 [project.scripts]
 provingground-server = "server.__main__:main"
