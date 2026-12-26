@@ -141,6 +141,39 @@
   }
 
   // ── range (home) ───────────────────────────────────────────────
+  // First-run cue on the range: points at the easiest scenario and puzzle.
+  // Shown only while no points are earned; dismissing it is remembered in
+  // this browser and nothing is sent to the server.
+  var START_KEY = 'provingground-start-hidden';
+  function startHidden() { try { return localStorage.getItem(START_KEY) === '1'; } catch (e) { return false; } }
+  function easiest(list) {
+    return list.slice().sort(function (a, b) { return a.difficulty - b.difficulty; })[0];
+  }
+  function startHere(o) {
+    if (startHidden() || (o.score && o.score.earned > 0)) return null;
+    var s = easiest(o.scenarios), p = easiest(o.puzzles);
+    if (!s && !p) return null;
+    function step(label, text, hash) {
+      return el('li', {}, [
+        el('button', { class: 'btn link', type: 'button', text: label, onclick: function () { location.hash = hash; } }),
+        el('span', { class: 'small muted', text: text })
+      ]);
+    }
+    var panel = el('section', { class: 'panel start-here', 'aria-label': 'Start here' });
+    var hide = el('button', { class: 'btn sm', type: 'button', text: 'Hide this', onclick: function () {
+      try { localStorage.setItem(START_KEY, '1'); } catch (e) { /* hidden for this page view only */ }
+      panel.parentNode.removeChild(panel);
+    } });
+    panel.appendChild(el('div', { class: 'row' }, [el('h2', { text: 'First time on the range? Start here' }), el('span', { class: 'spacer' }), hide]));
+    panel.appendChild(el('p', { class: 'small muted', text: 'Every scenario has three stages: read the workload as an attacker would, write a detection, then fix the manifest. Hints are there if you get stuck.' }));
+    var steps = [];
+    if (s) steps.push(step('Begin with \u201c' + s.title + '\u201d', 'The gentlest Kubernetes scenario. Its briefing explains what you are looking at.', '#/scenario/' + s.id));
+    if (p) steps.push(step('Or try \u201c' + p.title + '\u201d', 'The gentlest identity puzzle, if IAM or RBAC is what you came for.', '#/puzzle/' + p.id));
+    steps.push(step('Experiment in the policy sandbox', 'Paste a policy and ask what it allows. Nothing there is scored.', '#/sandbox'));
+    panel.appendChild(el('ol', {}, steps));
+    return panel;
+  }
+
   function viewRange() {
     setNav('#/');
     clear(main).appendChild(el('p', { class: 'muted', text: 'Loading…' }));
@@ -151,6 +184,8 @@
         el('h1', { text: 'The range' }),
         el('p', { text: 'Each scenario is a misconfigured workload. Read it the way an attacker would, write a detection that catches the abuse, then fix the manifest. The identity puzzles train the same instinct for IAM and RBAC. Everything runs on this machine; nothing here touches a real cluster or cloud account.' })
       ])]));
+      var cue = startHere(o);
+      if (cue) main.appendChild(cue);
       main.appendChild(el('div', { class: 'section-title' }, [el('h2', { text: 'Kubernetes scenarios' }), el('span', { text: 'recon, detect, fix' })]));
       main.appendChild(el('div', { class: 'cards' }, o.scenarios.map(function (s) {
         return el('button', { class: 'card', type: 'button', onclick: function () { location.hash = '#/scenario/' + s.id; } }, [
